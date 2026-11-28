@@ -420,7 +420,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 * 提交者默认是 `<host>/<user>/<repo>@<branch>`；`--agent`（或 `CALLTABLE_AGENT`）单独存一份，方便区分不同会话。
 * `ct run` 只读你的工作区：它用临时的 `GIT_INDEX_FILE` 生成快照，`.git/index`、`HEAD` 和工作树都保持原样。
 * 任务会拿到 `CALLTABLE_JOB_ID`、`CALLTABLE_PROJECT`、`CALLTABLE_HOST`、`CALLTABLE_SHA`、`CALLTABLE_BASE_SHA`、`CALLTABLE_DIRTY`、`CALLTABLE_BASE_REF_SHA`、`CALLTABLE_SUBMITTER`，外加隔离的 `TMPDIR`/`TMP`/`TEMP` 和构建默认值（`MSBUILDDISABLENODEREUSE=1`，…）。
-* 项目只有一个 profile 时（或者只有一个 profile 的主机名包含 `--platform` 关键字时），可以省略 `--host`。
+* 项目只有一个 profile 时（或者只有一个 profile 的主机名包含 `--platform` 关键字时），可以省略 `--host`。通配 profile（`project@*`、`*@host`、`*@*`）指不出具体是哪台主机，不算在内：只有它们时要写 `--host`。
 * 仓库里有 [`.calltable.json`](#仓库声明calltablejson) 时，`--project` 和 `--host` 都可以省略，`ct run verify` 直接跑声明里的命名任务。
 
 ## 配置
@@ -474,7 +474,7 @@ profile 放在配置文件旁边，或者检出目录的 `profiles/` 目录里�
 
 ## Profile
 
-profile 的文件名是 `<project>@<host>.json`（也可以是 `project@*` 和 `*@host`）。它设定那些不该让 agent 每次重复填写的默认值：
+profile 的文件名是 `<project>@<host>.json`。`project@*` 对这个项目在任意主机上生效，`*@host` 对这台主机上的任意项目生效，`*@*` 对所有任务生效；只取最具体的一个（`project@host` > `project@*` > `*@host` > `*@*`），不做合并。Windows 的文件名不能含 `*`：profile 以 JSON 里的 `name` 字段为准，通配 profile 可以放在 `any@runner-a.json` 这样的文件里，写 `"name": "*@runner-a"`。profile 设定那些不该让 agent 每次重复填写的默认值：
 
 ```json
 {

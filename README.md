@@ -663,7 +663,9 @@ Notes:
   `CALLTABLE_BASE_REF_SHA`, `CALLTABLE_SUBMITTER`, plus isolated `TMPDIR`/`TMP`/
   `TEMP` and build defaults (`MSBUILDDISABLENODEREUSE=1`, …).
 * `--host` can be omitted when the project has exactly one profile (or only one
-  profile whose host name contains the `--platform` keyword).
+  profile whose host name contains the `--platform` keyword). Wildcard
+  profiles (`project@*`, `*@host`, `*@*`) name no single host and are not
+  counted: with only those, pass `--host`.
 * Inside a repository with a [`.calltable.json`](#repository-declaration-calltablejson)
   `--project` and `--host` can both be omitted, and `ct run verify` runs a
   named task.
@@ -745,8 +747,13 @@ loaded; subdirectories are ignored.
 
 ## Profiles
 
-A profile is `<project>@<host>.json` (also `project@*` and `*@host`). It sets
-defaults the agent should not have to repeat:
+A profile is `<project>@<host>.json`. `project@*` applies to that project on
+any host, `*@host` to any project on that host and `*@*` to everything; only
+the most specific one is used (`project@host` > `project@*` > `*@host` >
+`*@*`), they are not merged. Windows file names cannot contain `*`: the
+profile is identified by its JSON `name` field, so a wildcard profile can live
+in a file such as `any@runner-a.json` with `"name": "*@runner-a"`. A profile
+sets defaults the agent should not have to repeat:
 
 ```json
 {
