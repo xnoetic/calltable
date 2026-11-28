@@ -454,6 +454,8 @@ hub 和执行器共用一个 JSON 文件（`config.example.json` 是完整的起
 
 配置文件的查找顺序：`--config` → `CALLTABLE_CONFIG` → `~/.calltable/config.json` → `~/.config/calltable/config.json`（Windows 上是 `%USERPROFILE%` 下的同名路径）。`ct setup` 在新机器上写 `~/.calltable/config.json`；已有 `~/.config/calltable/config.json` 的机器就地更新旧文件，老安装照常可用。Unix 上文件一创建就是 0600；`ct setup` 新建的目录是 0700，已有的 `~/.calltable` 不改权限。两个用户级文件都在时用 `~/.calltable/config.json`，`ct config show` 和 `ct doctor` 会标出实际用的文件和被忽略的那个。
 
+配置文件里的相对路径（`data_dir`、`runs_root`、`mirror_root`、`profiles_dir`）相对配置文件所在的目录解析，不看进程的工作目录；开头的 `~` 会展开。更早的版本里 `runs_root`、`mirror_root`、`profiles_dir` 是跟着工作目录走的：如果 hub 或执行器是从别的目录启动、这几项又写的是相对路径，升级前先改成绝对路径，否则运行目录和镜像目录会换位置。
+
 其他工具不要直接读配置文件（里面有 token），也不要解析 `MODE=...` 那一行：`ct config show --json` 输出实际使用的配置文件、hub 地址、有没有 token 和登记的 `machines`；`ct doctor --json` 输出模式、是否就绪、不就绪的原因和各主机在线情况，退出码不变。两条命令都不会输出 token。输出带版本号（`schema_version`），契约见 [spec/client-config.md](spec/client-config.md)。
 
 ```json

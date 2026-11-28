@@ -708,6 +708,14 @@ mode. If both user-level files exist,
 `~/.calltable/config.json` wins; `ct config show` and `ct doctor` name the file
 in use and the one being ignored.
 
+Relative paths in the config file (`data_dir`, `runs_root`, `mirror_root`,
+`profiles_dir`) are resolved against the directory that holds the config file,
+not the working directory of the process; a leading `~` is expanded. Earlier
+versions resolved `runs_root`, `mirror_root` and `profiles_dir` against the
+working directory: if a hub or executor is started from another directory with
+relative values, make them absolute before upgrading, otherwise the run and
+mirror directories move.
+
 Other tools should not read the config file (it holds the token) or parse the
 `MODE=...` line: `ct config show --json` reports the config file in use, the
 hub URL, whether a token is present and the registered `machines`, and

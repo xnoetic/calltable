@@ -75,6 +75,35 @@ class ConfigSearchTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CALLTABLE_PROFILES_DIR": str(custom)}):
             self.assertEqual(cfg.profiles_dir, custom)
 
+    def test_explicit_relative_paths_follow_config_not_cwd(self):
+        directory = self.root / "service"
+        profiles = directory / "custom-profiles"
+        profiles.mkdir(parents=True)
+        path = directory / "config.json"
+        path.write_text(json.dumps({"token": "t", "runs_root": "runs",
+                                    "mirror_root": "mirrors",
+                                    "profiles_dir": "custom-profiles"}), encoding="utf-8")
+        config = load_config(str(path))
+        self.assertEqual(config.runs_root, directory.resolve() / "runs")
+        self.assertEqual(config.mirror_root, directory.resolve() / "mirrors")
+        self.assertEqual(config.profiles_dir, profiles.resolve())
+
+    def test_absolute_and_home_paths_are_not_rebased(self):
+        # 绝对路径原样用；`~` 展开成家目录，不会被当成配置目录下的一个叫 `~` 的目录。
+        directory = self.root / "service"
+        directory.mkdir()
+        elsewhere = self.root / "elsewhere"
+        path = directory / "config.json"
+        path.write_text(json.dumps({"token": "t",
+                                    "runs_root": str(elsewhere / "runs"),
+                                    "mirror_root": "~/mirrors"}),
+                        encoding="utf-8")
+        config = load_config(str(path))
+        self.assertEqual(config.runs_root, elsewhere / "runs")
+        self.assertEqual(config.mirror_root, Path("~/mirrors").expanduser())
+        self.assertTrue(config.mirror_root.is_absolute())
+        self.assertNotIn(directory.resolve(), config.mirror_root.parents)
+
     def test_default_hub_and_owner_tailnet(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CALLTABLE_CONFIG", None)
