@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Start every task with fleet main
+
+On an owner's fleet machine, start **every new task** (including docs-only work) by checking fleet's remote `origin/main`: `gh api repos/xnoetic/fleet/git/ref/heads/main --jq .object.sha`. Read the [changelog](https://github.com/xnoetic/fleet/blob/main/CHANGELOG.md) and applicable rules at that SHA; a cached checkout is not a freshness check. Use the [fleet calltable guide](https://github.com/xnoetic/fleet/blob/main/CALLTABLE.md) for submission, waiting and evidence, and [verification routing](https://github.com/xnoetic/fleet/blob/main/VERIFICATION.md) for host selection. This repository defines what must pass. External contributors without fleet access follow the project instructions; if an owner machine is temporarily offline, report that rather than bypassing the rules.
+
 Notes for AI coding agents and contributors working in this repository.
 
 ## Verification does not depend on GitHub CI
