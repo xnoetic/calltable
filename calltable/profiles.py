@@ -128,6 +128,7 @@ class Profile:
     env_files: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     setup: list[str] = field(default_factory=list)
+    setup_skip_for: dict[str, list[list[str]]] = field(default_factory=dict)
     artifacts: list[str] = field(default_factory=list)
     timeout: int = 3 * 3600
     memory_max: str | None = None
@@ -147,6 +148,15 @@ class Profile:
     def from_dict(cls, data: dict, fallback_name: str) -> "Profile":
         name = data.get("name") or fallback_name
         project, _, host = name.partition("@")
+        setup = [str(step) for step in (data.get("setup") or [])]
+        skip = data.get("setup_skip_for", {})
+        if not isinstance(skip, dict) or any(
+            step not in setup or not isinstance(prefixes, list) or not prefixes
+            or any(not isinstance(prefix, list) or not prefix
+                   or not all(isinstance(arg, str) and arg for arg in prefix) for prefix in prefixes)
+            for step, prefixes in skip.items()
+        ):
+            raise ValueError(f"{name}: setup_skip_for must map existing setup steps to nonempty argv prefixes")
         return cls(
             name=name,
             project=data.get("project") or project,
@@ -155,7 +165,8 @@ class Profile:
             locks=[str(x) for x in (data.get("locks") or [])],
             env_files=[str(x) for x in (data.get("env_files") or [])],
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
-            setup=[str(x) for x in (data.get("setup") or [])],
+            setup=setup,
+            setup_skip_for=skip,
             artifacts=[str(x) for x in (data.get("artifacts") or [])],
             timeout=parse_duration(data.get("timeout"), 3 * 3600),
             memory_max=data.get("memory_max"),

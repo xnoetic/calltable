@@ -689,7 +689,7 @@ class Hub:
         bundle = self.store.job_bundle(job["id"])
         payload = dict(job)
         payload["bundle_url"] = (f"/api/jobs/{job['id']}/bundle" if bundle else "")
-        payload["profile_data"] = profile_to_dict(profile) if profile else {}
+        payload["profile_data"] = profile_to_dict(profile, job["cmd"]) if profile else {}
         if job.get("artifact_patterns") is not None:
             # 仓库声明的产物 glob 取代 hub profile 的（命令行 > 声明 > profile）。
             payload["profile_data"]["artifacts"] = list(job["artifact_patterns"])
@@ -727,7 +727,7 @@ def submission_fingerprint(**fields) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def profile_to_dict(profile: Profile | None) -> dict:
+def profile_to_dict(profile: Profile | None, command: list[str] | None = None) -> dict:
     if profile is None:
         return {}
     return {
@@ -738,7 +738,8 @@ def profile_to_dict(profile: Profile | None) -> dict:
         "locks": profile.locks,
         "env_files": profile.env_files,
         "env": profile.env,
-        "setup": profile.setup,
+        "setup": [step for step in profile.setup if not any(
+            (command or [])[:len(prefix)] == prefix for prefix in profile.setup_skip_for.get(step, []))],
         "artifacts": profile.artifacts,
         "timeout": profile.timeout,
         "memory_max": profile.memory_max,

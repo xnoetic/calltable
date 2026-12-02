@@ -720,6 +720,7 @@ defaults the agent should not have to repeat:
   "env_files": ["/etc/calltable/env/dotnet.sh"],
   "env": {"DOTNET_NOLOGO": "1"},
   "setup": ["pnpm install --frozen-lockfile"],
+  "setup_skip_for": {"pnpm install --frozen-lockfile": [["lake", "build"]]},
   "artifacts": ["**/TestResults/*.trx"],
   "timeout": "1h",
   "memory_max": "4G",
@@ -742,6 +743,12 @@ edit project/host paths:
 ```bash
 cp profiles/examples/dotnet@runner-a.json profiles/dotnet@runner-a.json
 ```
+
+`setup_skip_for` skips individual `setup` steps for commands that do not need
+them: it maps a step (which must appear in `setup`) to a list of argv
+prefixes, and the step is dropped when the job command starts with one of them
+(`["lake", "build"]` matches `lake build Foo` but not `bash -c "lake build"`).
+An unknown step or an empty prefix makes the profile invalid.
 
 `env_files` are sourced with `. <file>` on Linux; a missing file fails the job
 with exit code 97. `artifacts` are worktree-relative globs (`**` supported). A
