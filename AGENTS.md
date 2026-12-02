@@ -10,5 +10,7 @@ Notes for AI coding agents and contributors working in this repository.
 
 Since 2026-11-25 this repository does not use GitHub Actions for verification, nor for building, releasing or deploying (publishing GitHub Pages is the only exception). `.github/workflows/` may only hold a workflow that publishes GitHub Pages; do not add any other workflow.
 
-- Run tests, checks and builds locally (or on a verification host through calltable `ct`) before pushing.
-- Commit and push notes state the commands actually run and where; never write "CI passed" and do not wait for CI results.
+- The full suite (`python bin/ci-local`, which runs through calltable `ct` on the verification hosts) is required before a change is merged into `main`, not before pushing a branch or opening a pull request.
+- Pushing a branch or opening a pull request needs no calltable run; running the tests related to the change locally is enough, and is optional.
+- Run the full suite on the exact commit that lands on `main`; if the merge rewrites commits (squash or rebase), verify the result before pushing `main`.
+- Commit, push and merge notes state the commands actually run and where; never write "CI passed" and do not wait for CI results.

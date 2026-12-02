@@ -48,10 +48,16 @@ against a real deployment from a test.
 3. Update `README.md` when user-facing commands, config keys or profile fields
    change, and make the same change in `README.zh-CN.md` (the Chinese
    translation; both files share the images in `docs/images/`).
-4. Make sure the suite is green on your platform. There is no GitHub Actions
-   workflow in this repository: run `python bin/ci-local` to execute the suite
-   through calltable on the real executors, `devpc` (Linux) and `yiqipc`
-   (Windows); it exits non-zero unless both pass.
+4. Opening or updating a pull request does not require the full suite; run the
+   tests related to your change locally if you like.
+
+### Before merging into `main`
+
+There is no GitHub Actions workflow in this repository, so whoever merges runs
+`python bin/ci-local` on the commit that will land on `main`. It executes the
+suite through calltable on the real executors, `devpc` (Linux) and `yiqipc`
+(Windows), and exits non-zero unless both pass. Do not merge until it is green,
+and state in the merge note where it ran.
 
 ## Code layout
 
