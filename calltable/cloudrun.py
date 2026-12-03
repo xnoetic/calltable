@@ -687,6 +687,19 @@ class Provisioner:
     def hosts(self) -> list[str]:
         return list(self.settings)
 
+    def available(self, host: str) -> bool:
+        """这台按需主机现在能不能接任务：已启用、不在冷却、没到花费上限。
+
+        它没有常驻执行器，``last_seen`` 只在预留任务时刷新；看板和 ``ct hosts``
+        的「在线」用这个结果，调度仍按 ``last_seen``。
+        """
+        settings = self.settings.get(host)
+        if settings is None or not settings.enabled:
+            return False
+        if self._cooling_down(host):
+            return False
+        return self.month_spend(host) < settings.monthly_budget_usd
+
     # ---- 花费
     def month_spend(self, host: str, at: float | None = None) -> float:
         settings = self.settings[host]

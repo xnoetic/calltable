@@ -563,6 +563,18 @@ class Hub:
         return {"bundle_id": bundle_id, "heads": heads, "size": size}
 
     # ------------------------------------------------------------ 心跳对账
+    def hosts_view(self) -> list[dict]:
+        """对外展示的主机列表：按需主机（Cloud Run）没有常驻心跳，
+        「在线」改为它现在能不能接任务。"""
+        hosts = self.store.hosts()
+        if self.cloudrun is None:
+            return hosts
+        for host in hosts:
+            if host["name"] in self.cloudrun.settings:
+                host["on_demand"] = True
+                host["online"] = self.cloudrun.available(host["name"])
+        return hosts
+
     def heartbeat(self, host: str, worker: str, running: list[str],
                   os_name: str = "", version: str = "",
                   system: dict | None = None) -> dict:
@@ -884,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 return self._json(200, self._state())
             if path == "/api/hosts":
-                return self._json(200, {"hosts": self.hub.store.hosts(),
+                return self._json(200, {"hosts": self.hub.hosts_view(),
                                         "groups": self.hub.config.groups})
             if path == "/api/cloudrun":
                 summary = (self.hub.cloudrun.summary()
@@ -892,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"hosts": summary})
             if path == "/api/groups":
                 return self._json(200, {"groups": self.hub.config.groups,
-                                        "hosts": self.hub.store.hosts()})
+                                        "hosts": self.hub.hosts_view()})
             if path == "/api/jobs":
                 status = (self.query.get("status") or [None])[0]
                 limit = int((self.query.get("limit") or ["100"])[0])
@@ -1374,7 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 看板聚合 ---------------------------------------------------
     def _state(self) -> dict:
-        hosts = self.hub.store.hosts()
+        hosts = self.hub.hosts_view()
         running = [job for host in hosts for job in host["running"]]
         queued = self.hub.with_queue_info(
             self.hub.store.jobs(status=QUEUED, limit=200))

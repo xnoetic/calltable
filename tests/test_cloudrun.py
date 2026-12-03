@@ -274,6 +274,38 @@ class ProvisionTests(Base):
         self.assertIsNone(self.hub.claim("cloudrun", "static-exec"))
 
 
+class HostViewTests(Base):
+    """按需主机没有常驻心跳：看板的「在线」看它能不能接任务。"""
+
+    def view(self) -> dict:
+        return {host["name"]: host for host in self.hub.hosts_view()}
+
+    def test_idle_cloudrun_host_is_online(self):
+        view = self.view()
+        self.assertTrue(view["cloudrun"]["online"])
+        self.assertTrue(view["cloudrun"]["on_demand"])
+        self.assertFalse(view["h1"]["online"])
+        self.assertNotIn("on_demand", view["h1"])
+        # 调度依据不变：没预留过任务的 cloudrun 主机 last_seen 仍为 0。
+        raw = {host["name"]: host for host in self.store.hosts()}
+        self.assertFalse(raw["cloudrun"]["online"])
+
+    def test_cooling_down_host_is_offline(self):
+        settings = self.provisioner.settings["cloudrun"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.provisioner._start_cooldown("cloudrun", settings, "launch failed")
+        self.assertFalse(self.view()["cloudrun"]["online"])
+
+
+class DisabledHostViewTests(Base):
+    hosts_overrides = {"enabled": False}
+
+    def test_disabled_host_is_offline(self):
+        self.assertFalse(self.provisioner.available("cloudrun"))
+        self.assertFalse({host["name"]: host for host in self.hub.hosts_view()}
+                         ["cloudrun"]["online"])
+
+
 class AttachTests(Base):
     def test_attach_binds_worker_once(self):
         job = self.submit()
@@ -931,6 +963,14 @@ class UnknownProviderTests(unittest.TestCase):
 
 class BudgetTests(Base):
     hosts_overrides = {"monthly_budget_usd": 1.0}
+
+    def test_over_budget_host_is_shown_offline(self):
+        self.store.cloud_record_launch("old", "cloudrun", cloud_job="j", vcpu=8,
+                                       memory_gib=32, launched=now() - 7200)
+        self.store.cloud_update("old", ended=now() - 1)
+        self.assertFalse(self.provisioner.available("cloudrun"))
+        view = {host["name"]: host for host in self.hub.hosts_view()}
+        self.assertFalse(view["cloudrun"]["online"])
 
     def test_month_spend_counts_running_and_finished_executions(self):
         current = now()
