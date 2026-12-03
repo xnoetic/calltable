@@ -27,7 +27,7 @@ ENTRYPOINT = REPO_ROOT / "calltable" / "cloudrun_assets" / "entrypoint.sh"
 
 FAKE_GCLOUD = r'''#!PYTHON
 """Fake gcloud for calltable tests: emulates `run jobs execute/executions`."""
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_GCLOUD_STATE"])
@@ -74,7 +74,8 @@ if args[:4] == ["run", "jobs", "executions", "describe"]:
     if alive(pid):
         print(json.dumps({"status": {}}))
     else:
-        print(json.dumps({"status": {"completionTime": "2026-11-25T00:00:00Z",
+        ended = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        print(json.dumps({"status": {"completionTime": ended,
                                      "succeededCount": 1}}))
     sys.exit(0)
 if args[:4] == ["run", "jobs", "executions", "cancel"]:
