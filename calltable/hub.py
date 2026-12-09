@@ -75,6 +75,7 @@ class Hub:
         self.store.dashboard_base_url = config.public_url
         self.store.idempotency_window = config.idempotency_window_seconds
         self.profiles = load_profiles(config.profiles_dir)
+        self.store.member_filter = self.member_can_run
         self.upload_slots = threading.BoundedSemaphore(UPLOAD_SLOTS)
         self.wait_slots = threading.BoundedSemaphore(config.max_waiters)
         self.event_slots = threading.BoundedSemaphore(config.max_event_streams)
@@ -471,6 +472,11 @@ class Hub:
         一个组任务最多保留**一台** provider 主机（第一台符合条件的）：
         ``cloud_executions`` 按任务 id 记一条，第二台的拉起会覆盖第一台的
         花费和待删 git ref 记录。
+
+        其余成员按 :meth:`member_can_run` 过滤：项目在这台主机上的 profile 是
+        ``unsupported`` 的不要；任务带 profile（首选成员能解析出 profile）时，
+        找不到自己 profile 的成员也不要——它只能借用首选成员的 profile，里面的
+        env 文件和路径属于另一台主机。
         """
         kept, dropped = [], []
         provider_kept = False
@@ -478,16 +484,44 @@ class Hub:
             spec = self.config.hosts.get(member)
             if spec is not None and spec.provider == "cloudrun":
                 if provider_kept or not self._has_host_profile(project, member):
-                    dropped.append(member)
+                    dropped.append(f"{member} (no {project}@{member} profile)")
                     continue
                 provider_kept = True
+            elif not self.member_can_run(project, member, ""):
+                dropped.append(f"{member} ({project} is unsupported there)")
+                continue
             kept.append(member)
+        if kept:
+            first = find_profile(self.profiles, project, kept[0])
+            job_profile = first.name if first is not None else ""
+            usable = []
+            for member in kept:
+                if self.member_can_run(project, member, job_profile):
+                    usable.append(member)
+                else:
+                    dropped.append(f"{member} (no {project} profile)")
+            kept = usable
         if not kept:
             raise ValueError(
                 f"no host of group {group!r} can run project {project!r}: "
-                f"{', '.join(dropped)} only take group jobs of projects with a "
-                f"{project}@<host> profile")
+                f"{', '.join(dropped)}; group jobs only go to members with "
+                f"their own {project}@<host> profile")
         return kept
+
+    def member_can_run(self, project: str, member: str, job_profile: str) -> bool:
+        """组任务能不能交给成员 ``member``（提交与 claim 用同一条判断）。
+
+        * 项目在这台主机上能解析出 profile（``project@member``、``project@*``、
+          ``*@member``、``*@*``）：不是 ``unsupported`` 就行；
+        * 解析不出：执行时只能借用任务提交时记下的 profile ``job_profile``
+          （首选成员的，env 文件和路径属于那台主机，例如在别的主机上
+          ``env_files`` 读不到、以 97 退出），所以只有任务本来就不带 profile
+          时才行。
+        """
+        profile = find_profile(self.profiles, project, member)
+        if profile is not None:
+            return not profile.unsupported
+        return not job_profile
 
     def _has_host_profile(self, project: str, host: str) -> bool:
         profile = self.profiles.get(f"{project}@{host}")

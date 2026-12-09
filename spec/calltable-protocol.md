@@ -118,8 +118,10 @@ Every queued job returned by the API is enriched with:
   lock** and were created earlier. It is the restaurant "2 parties ahead of
   you". Jobs for other hosts/slots/locks are not counted.
 * `queued_seconds` is wall time since the ticket was created.
-* `targets` is the host group's member list (priority order); `group` is the
-  group name or empty for a single-host job.
+* `targets` is the host group's member list (priority order) without the
+  members that cannot run the project (no profile of their own while the job
+  carries one, or an `unsupported` profile); `group` is the group name or empty
+  for a single-host job.
 * `runtime_seconds` is the predicted duration of **this** job.
 * `wait_seconds` is the predicted time until this job starts, and
   `starts_in_seconds = wait_seconds` (kept for clarity in receipts).

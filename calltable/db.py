@@ -23,6 +23,7 @@ import sqlite3
 import statistics
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from .util import iso, json_dumps, json_loads, new_id, now
@@ -315,6 +316,10 @@ class Store:
         #: provider 注入：主机名 → 冷却截止时间。冷却中的主机在 claim 里按
         #: 「不可用」处理（与 drain 相同），组任务交给其余成员。
         self.host_cooldowns: dict[str, float] = {}
+        #: hub 注入：``(project, member, job_profile) -> bool``。组任务的成员
+        #: 返回 False 时按「不可用」跳过（没有自己的 profile 却要借用别的主机的
+        #: profile），任务留给其余成员。None 表示不过滤。
+        self.member_filter: Callable[[str, str, str], bool] | None = None
         self.lock = threading.RLock()
         self.conn = connect(db_path)
         # 状态变化通知：长轮询与 SSE 用条件变量等待，不短间隔轮询。
@@ -951,6 +956,14 @@ class Store:
                     for member in targets:
                         row = hosts.get(member)
                         if row is None:
+                            continue
+                        # 组任务只派给能跑这个项目的成员（hub 判断：不借用别的
+                        # 主机的 profile，不派给 unsupported 的成员）。提交时
+                        # 已经按同一条判断过滤过 targets；这里再查一遍，管住
+                        # 过滤上线前就在排队的任务。
+                        if (job["group_name"] and self.member_filter is not None
+                                and not self.member_filter(
+                                    job["project"], member, job["profile"])):
                             continue
                         # 离线主机不能作为「首选成员」，否则会把任务饿死。
                         if not row["last_seen"] or now_ts - row["last_seen"] > 90:

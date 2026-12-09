@@ -142,7 +142,13 @@ green result actually validated. calltable turns those into deterministic facts:
   at claim time.
 * **Host groups.** `--host linux` expands to an ordered member list; a job is
   claimed by exactly one member: the first online member with a free slot and no
-  lock conflict. (`groups` in the config.)
+  lock conflict. (`groups` in the config.) A member never runs a job with
+  another host's profile: when the project has a profile on the first member,
+  members without a profile of their own (`<project>@<member>`,
+  `<project>@*`, `*@<member>`) are left out, and so are members whose profile
+  is `unsupported`. Projects without a profile on the first member go to every
+  member, as before. The same check runs at claim time, so jobs queued before
+  a profile changed follow it after the hub restarts.
 * **Slots are per host** (`heavy: 2, light: 1`, …). A slot that a host does
   not configure has a limit of 0: leaving it out does not mean unlimited
   concurrency.

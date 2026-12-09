@@ -136,6 +136,7 @@ class HubTests(unittest.TestCase):
     def test_group_job_records_targets_and_group(self):
         self.hub.config.raw["groups"] = {"linux": ["h1", "h2"]}
         self.hub.config.raw["hosts"]["h2"] = {"slots": {"heavy": 1, "light": 2}}
+        self._write_profile("demo@h2")
         job = self.hub.create_job({"project": "demo", "host": "linux",
                                    "cmd": ["true"]})
         self.assertEqual(job["group_name"], "linux")
@@ -232,6 +233,7 @@ class HubTests(unittest.TestCase):
         self.hub.config.raw["groups"] = {"linux": ["h1", "h2"]}
         self.hub.config.raw["hosts"]["h2"] = {"slots": {"heavy": 1, "light": 1}}
         self.hub.store.seed_host("h2", {"heavy": 1, "light": 1}, [])
+        self._write_profile("demo@h2")
         job = self.hub.create_job({"project": "demo", "host": "linux",
                                    "cmd": ["true"],
                                    "client_version": __version__,
@@ -243,6 +245,81 @@ class HubTests(unittest.TestCase):
         self.hub.store.heartbeat("h2", "w2", [])
         claimed = self.hub.store.claim("h2", "w2")
         self.assertEqual(claimed["locks_display"], ["fullgate@h2"])
+
+    # ---- 组成员必须能跑这个项目 ----------------------------------------
+    def _two_member_group(self, members=("h1", "h2")):
+        self.hub.config.raw["hosts"]["h2"] = {"slots": {"heavy": 1, "light": 2}}
+        self.hub.store.seed_host("h2", {"heavy": 1, "light": 2}, [])
+        self.hub.config.raw["groups"] = {"linux": list(members)}
+
+    def _go_offline(self, host: str):
+        with self.hub.store.lock:
+            self.hub.store.conn.execute(
+                "UPDATE hosts SET last_seen=? WHERE name=?",
+                (time.time() - 1000, host))
+
+    def test_group_skips_members_that_would_borrow_another_hosts_profile(self):
+        self._two_member_group()
+        # h2 没有 demo 的 profile：执行时只能借用 demo@h1（另一台主机的
+        # env 文件和路径），所以不派给它。
+        job = self._submit("linux")
+        self.assertEqual(job["targets"], ["h1"])
+        self.assertEqual(job["profile"], "demo@h1")
+        # 项目级 profile（demo@*）对 h2 也成立。
+        self._write_profile("demo@*")
+        self.assertEqual(self._submit("linux")["targets"], ["h1", "h2"])
+        # 首选成员上就没有 profile 的项目照旧：任务不带 profile，谁都能跑。
+        self.assertEqual(self._submit("linux", project="other")["targets"],
+                         ["h1", "h2"])
+        self._write_profile("late@h2", project="late", host="h2")
+        job = self._submit("linux", project="late")
+        self.assertEqual(job["targets"], ["h1", "h2"])
+        self.assertEqual(job["profile"], "")
+
+    def test_group_skips_members_whose_profile_is_unsupported(self):
+        self._two_member_group(("h2", "h1"))
+        self._write_profile("demo@h2", unsupported=True, note="not provisioned")
+        job = self._submit("linux")
+        self.assertEqual(job["targets"], ["h1"])
+        self.assertEqual(job["profile"], "demo@h1")
+        # 直接写主机名仍然报 unsupported。
+        with self.assertRaises(ValueError) as ctx:
+            self._submit("h2")
+        self.assertIn("unsupported", str(ctx.exception))
+        self._write_profile("demo@h1", unsupported=True, note="gone")
+        with self.assertRaises(ValueError) as ctx:
+            self._submit("linux")
+        self.assertIn("no host of group 'linux' can run project 'demo'",
+                      str(ctx.exception))
+
+    def test_claim_skips_group_members_that_cannot_run_the_project(self):
+        self._two_member_group()
+        self._write_profile("demo@h2")
+        queued = self._submit("linux")
+        self.assertEqual(queued["targets"], ["h1", "h2"])
+        # 上线前就在排队的任务（或 profile 后来被删掉）：targets 里还有 h2，
+        # claim 时同样不派给它。
+        (self.root / "profiles" / "demo@h2.json").unlink()
+        self.hub.profiles = load_profiles(self.root / "profiles")
+        self._go_offline("h1")
+        self.hub.store.heartbeat("h2", "w2", [])
+        self.assertIsNone(self.hub.store.claim("h2", "w2"))
+        # 直接写主机名的任务不受影响。
+        direct = self._submit("h2")
+        claimed = self.hub.store.claim("h2", "w2")
+        self.assertEqual(claimed["id"], direct["id"])
+        self.hub.store.heartbeat("h1", "w1", [])
+        claimed = self.hub.store.claim("h1", "w1")
+        self.assertEqual(claimed["id"], queued["id"])
+        self.assertEqual(claimed["host"], "h1")
+
+    def test_claim_keeps_group_jobs_without_a_profile_on_every_member(self):
+        self._two_member_group()
+        job = self._submit("linux", project="other")
+        self._go_offline("h1")
+        self.hub.store.heartbeat("h2", "w2", [])
+        claimed = self.hub.store.claim("h2", "w2")
+        self.assertEqual(claimed["id"], job["id"])
 
     def test_group_uses_per_host_profile_override(self):
         self.hub.config.raw["groups"] = {"linux": ["h1", "h2"]}
@@ -436,6 +513,7 @@ class HubTests(unittest.TestCase):
 
     def test_group_job_gets_the_tier_of_the_host_that_claimed_it(self):
         self._host_tiers()
+        self._write_profile("demo@h2")
         self.hub.config.raw["groups"] = {"linux": ["h1", "h2"]}
         with self.hub.store.lock:
             self.hub.store.conn.execute(

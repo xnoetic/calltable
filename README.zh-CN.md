@@ -111,7 +111,7 @@
 
 * **hub 是唯一的权威。** 执行器只管认领；槽位和锁的检查，与把任务标成 `running` 在同一个事务里完成。
 * **锁有两种作用域。** `fullgate` 是全局锁（跨主机互斥）；`fullgate@{host}` 按主机生效，认领时展开成实际的主机名。
-* **主机组。** `--host linux` 展开成一个有序的成员列表；一个任务只会被其中一个成员认领：第一个在线、有空闲槽位且没有锁冲突的成员。（配置里的 `groups`。）
+* **主机组。** `--host linux` 展开成一个有序的成员列表；一个任务只会被其中一个成员认领：第一个在线、有空闲槽位且没有锁冲突的成员。（配置里的 `groups`。）成员不会拿另一台主机的 profile 跑任务：项目在首选成员上有 profile 时，没有自己 profile（`<project>@<成员>`、`<project>@*`、`*@<成员>`）的成员不接这个任务，profile 是 `unsupported` 的成员也不接；项目在首选成员上没有 profile 时照旧发给所有成员。认领时会再按同一条规则检查一遍，所以 profile 改动后 hub 重启，已经在排队的任务也按新 profile 走。
 * **槽位按主机配置**（`heavy: 2, light: 1`，…）。主机没配置的槽位，上限是 0；不配上限不等于“并发不限”。
 * **每个任务独立检出**：`git clone --shared --no-checkout` 加一次 detached 检出。刻意不用 `git worktree`，因为并发的 worktree 共享 `refs/remotes/origin/main`，会互相覆盖。
 * **代码以 bundle 传输。** 客户端上传增量 bundle，hub 把它导入 bare mirror，执行器再下载。链路慢时，可以用 `ct seed` 从本地检出预先填好 mirror。
