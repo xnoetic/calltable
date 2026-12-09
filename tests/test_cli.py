@@ -654,7 +654,7 @@ class HostsQueueVisibilityTests(unittest.TestCase):
                  "disk_low": True,
                  "system": {"disk_free_gb": 12.5, "disk_runs_gb": 310.0,
                             "mem_free_gb": 3.1, "mem_total_gb": 31.0,
-                            "load1": 4.2,
+                            "load1": 4.2, "max_jobs": 3,
                             "disk_reason": "runs 310.0GB > 300GB"}},
                 {"name": "runner-b", "online": True, "slots": {"light": 2},
                  "used": {}, "locks": [], "running": [], "queue": 0,
@@ -678,6 +678,7 @@ class HostsQueueVisibilityTests(unittest.TestCase):
         self.assertIn("runs=310.0G", out)
         self.assertIn("mem=3.1G/31.0G", out)
         self.assertIn("load=4.2", out)
+        self.assertIn("max_jobs=3", out)
         self.assertIn("queue=2", out)
         self.assertIn("queued=1", out)
         self.assertIn("waited=1m30s", out)

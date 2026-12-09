@@ -151,7 +151,10 @@ green result actually validated. calltable turns those into deterministic facts:
   a profile changed follow it after the hub restarts.
 * **Slots are per host** (`heavy: 2, light: 1`, …). A slot that a host does
   not configure has a limit of 0: leaving it out does not mean unlimited
-  concurrency.
+  concurrency. Slots limit each class; the executor's `max_jobs` limits the
+  total. The executor reports it in its heartbeat, and a host that is running
+  that many jobs gets no new ones, so a group job goes to the next member
+  instead of waiting for it.
 * **Every job gets its own checkout**: `git clone --shared --no-checkout` plus a
   detached checkout. `git worktree` is deliberately not used, because concurrent
   worktrees share `refs/remotes/origin/main` and overwrite each other.
@@ -667,6 +670,7 @@ complete starting point). Keys include:
 | `profiles_dir` | where `*.json` profiles are loaded from |
 | `resource_defaults` | per-slot `memory_max` / `cpu_weight` / systemd `slice` |
 | `hosts.<name>.resource_defaults` | same shape, for jobs that run on that host; merged per slot and key over the hub-wide tiers (rule and profile own-slot `memory_max` still win) |
+| `max_jobs` | executor: how many jobs it runs at once (default 2); reported to the hub |
 | `min_free_gb`, `runs_max_gb` | disk watermarks before claiming new jobs |
 | `retention_*`, `log_cap_bytes`, `keep_ref_days` | retention and hard caps |
 | `upstreams`, `upstream_interval` | optional read-only upstream fetch by the hub |

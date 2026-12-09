@@ -934,6 +934,8 @@ def cmd_hosts(config: Config, args) -> int:
                               f"{system.get('mem_total_gb', 0)}G")
             if system.get("load1"):
                 detail.append(f"load={system['load1']}")
+            if system.get("max_jobs"):
+                detail.append(f"max_jobs={system['max_jobs']}")
             if system.get("disk_reason"):
                 detail.append(f"disk_low_reason={system['disk_reason']}")
             if detail:

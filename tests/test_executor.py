@@ -475,6 +475,16 @@ class ExecutorTests(unittest.TestCase):
         self.assertFalse(system["disk_low"])
         self.assertIn("mem_total_gb", system)
         self.assertIn("load1", system)
+        self.assertEqual(system["max_jobs"], self.config.max_jobs)
+
+    def test_once_executor_does_not_report_max_jobs(self):
+        # Cloud Run 这类一次一任务的执行器同一主机名下有多个实例，各自的
+        # max_jobs 不是这台主机的上限。
+        once = Executor(self.config, once=True, client=self.client)
+        self.assertTrue(once.heartbeat())
+        body = [b for path, b in self.client.posts
+                if path == "/api/hosts/heartbeat"][-1]
+        self.assertNotIn("max_jobs", body["system"])
 
     def test_claim_loop_stops_while_disk_is_low(self):
         self.exec.disk_status = lambda force=False: executor_module.disk.DiskStatus(

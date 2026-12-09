@@ -366,6 +366,11 @@ class Executor:
             "mem_free_gb": round(available / disk.GB, 1),
             "load1": disk.load_average(),
         })
+        if not self.once:
+            # 常驻执行器同时最多跑几个任务。hub 的槽位按类别计数，加起来可能
+            # 比这个数大；执行器满了就不再来领，hub 据此不把它当首选成员。
+            # 一次一任务的执行器（Cloud Run）同一主机名下有多个实例，不报。
+            payload["max_jobs"] = self.config.max_jobs
         return payload
 
     def _claim_loop(self) -> None:

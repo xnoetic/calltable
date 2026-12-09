@@ -242,6 +242,38 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(claimed["id"], job["id"])
         self.assertEqual(claimed["host"], "h2")
 
+    def test_group_falls_back_when_first_members_executor_is_full(self):
+        # h1 的槽位加起来是 3，但执行器报告最多同时跑 1 个：它已经在跑一个
+        # light 任务，heavy 槽位还空着，也不能再当首选成员。
+        self.store.heartbeat("h1", "w1", [], system={"max_jobs": 1})
+        self._job(host="h1", slot="light")
+        self.assertIsNotNone(self.store.claim("h1", "w1"))
+        job = self._group_job(["h1", "h2"])
+        self.assertIsNone(self.store.claim("h1", "w1"))
+        claimed = self.store.claim("h2", "w2")
+        self.assertEqual(claimed["id"], job["id"])
+        self.assertEqual(claimed["host"], "h2")
+
+    def test_executor_max_jobs_caps_the_hosts_total(self):
+        self.store.heartbeat("h1", "w1", [], system={"max_jobs": 2})
+        first = self._job(slot="light")
+        second = self._job(slot="heavy")
+        third = self._job(slot="light")
+        self.assertEqual(self.store.claim("h1", "w1")["id"], first["id"])
+        self.assertEqual(self.store.claim("h1", "w1")["id"], second["id"])
+        self.assertIsNone(self.store.claim("h1", "w1"))
+        self.store.finish(first["id"], status="succeeded", exit_code=0)
+        self.assertEqual(self.store.claim("h1", "w1")["id"], third["id"])
+
+    def test_hosts_without_a_reported_max_jobs_use_slots_only(self):
+        # 旧执行器的心跳里没有 max_jobs：只按槽位（heavy 1 + light 2）。
+        self.store.heartbeat("h1", "w1", [], system={"disk_low": False})
+        for slot in ("heavy", "light", "light", "light"):
+            self._job(slot=slot)
+        for _ in range(3):
+            self.assertIsNotNone(self.store.claim("h1", "w1"))
+        self.assertIsNone(self.store.claim("h1", "w1"))
+
     def test_group_falls_back_when_first_member_is_offline(self):
         with self.store.lock:
             self.store.conn.execute(

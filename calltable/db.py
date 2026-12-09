@@ -267,6 +267,19 @@ def cancel_precedence(status: str, exit_code: int | None,
     return "cancelled", exit_code, note
 
 
+def _at_executor_capacity(system_json: str, used: dict[str, int]) -> bool:
+    """主机在跑的任务数是否已到执行器心跳里报的 ``max_jobs``。
+
+    槽位按类别限制，``max_jobs`` 限制总数；没报（旧执行器、Cloud Run）时不限。
+    """
+    system = json_loads(system_json, {}) or {}
+    try:
+        cap = int(system.get("max_jobs") or 0)
+    except (TypeError, ValueError):
+        return False
+    return cap > 0 and sum(used.values()) >= cap
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False,
@@ -978,7 +991,12 @@ class Store:
                             continue
                         limits = json_loads(row["slots"], {})
                         limit = int(limits.get(job["slot"], 0))
-                        if used.get(member, {}).get(job["slot"], 0) >= limit:
+                        member_used = used.get(member, {})
+                        if member_used.get(job["slot"], 0) >= limit:
+                            continue
+                        # 执行器自己的并发上限满了，它不会再来领；还把它当首选
+                        # 成员的话，组任务会一直等它，后面有空的成员也领不到。
+                        if _at_executor_capacity(row["system"], member_used):
                             continue
                         expanded = self.expand_locks(json_loads(job["locks"], []),
                                                      member)
