@@ -6,8 +6,10 @@
 * macOS 没有 ``/proc``，用 ``ps``（``calltable.proc_posix.PsImpl``）。
 
 采样口径：按 session id（``setsid`` 后整棵树同一个 session）加上父子关系闭包
-找出全部后代，累加 RSS 与 utime+stime；峰值取历史最大值。连续两次采样都超过
-``soft_limit_bytes`` 时置 ``exceeded``，由执行器杀掉整棵树并记为 error。
+找出全部后代，累加各进程的内存与 utime+stime；峰值取历史最大值。内存在 Linux
+上取 PSS（共享页按共享进程数分摊），读不到时退回 RSS；macOS 的 ``ps`` 只有
+RSS。连续两次采样都超过 ``soft_limit_bytes`` 时置 ``exceeded``，由执行器杀掉
+整棵树并记为 error。
 
 进程表条目的字段固定为 ``state`` / ``ppid`` / ``session`` / ``utime`` /
 ``stime``（utime+stime 用 tick 表示）。
@@ -54,11 +56,11 @@ class TreeSampler:
         raise NotImplementedError
 
     def _rss_bytes(self, pid: int) -> int:
-        """单个进程的常驻内存（字节）。"""
+        """单个进程计入整棵树的内存（字节）。"""
         return 0
 
     def _rss_of(self, table: dict[int, dict], pid: int) -> int:
-        """某个进程的 RSS。默认逐 pid 去读（/proc）；ps 版直接查表。"""
+        """某个进程的内存。默认逐 pid 去读（/proc）；ps 版直接查表。"""
         return self._rss_bytes(pid)
 
     def _pids(self, table: dict[int, dict] | None = None) -> list[int]:

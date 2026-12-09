@@ -199,7 +199,10 @@ python -m calltable hub --config ~/.config/calltable/config.json
 ```
 
 Run an executor on each worker machine (Linux uses `systemd-run --user --scope`
-when available, otherwise a plain process group):
+when available, otherwise a plain process group; there `memory_max` is a soft
+limit: the executor samples the memory of the whole process tree, counting
+pages shared between processes once (PSS), and stops the job after two samples
+over the limit):
 
 ```bash
 cp config.example.json config.exec.json   # set exec_host, hub_url, token, runs_root

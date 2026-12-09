@@ -144,8 +144,12 @@ class SystemdImpl:
 class DirectImpl(TreeSampler):
     """没有 systemd 时的退路：setsid 进程组 + /proc 整棵进程树采样。
 
-    采样口径见 :mod:`calltable.proc_tree`；这里只负责从 ``/proc`` 取进程表。
+    采样口径见 :mod:`calltable.proc_tree`；这里负责从 ``/proc`` 取进程表和每个
+    进程的内存。
     """
+
+    #: 读 ``<proc_root>/<pid>/...``；测试里换成临时目录。
+    proc_root = "/proc"
 
     # ---------------------------------------------------------- /proc 扫描
     @staticmethod
@@ -181,16 +185,33 @@ class DirectImpl(TreeSampler):
                 continue
         return table
 
-    @staticmethod
-    def _rss_bytes(pid: int) -> int:
-        try:
-            with open(f"/proc/{pid}/status", encoding="ascii") as handle:
-                for line in handle:
-                    if line.startswith("VmRSS:"):
-                        return int(line.split()[1]) * 1024
-        except (OSError, ValueError, IndexError):
-            pass
-        return 0
+    def _rss_bytes(self, pid: int) -> int:
+        """单个进程计入软上限的内存：优先 PSS，读不到时退回 VmRSS。
+
+        整棵树按 VmRSS 相加会把共享页按进程数重复计算：同一批文件的 mmap
+        （Lean 的 ``.olean``、.NET 运行时与程序集）、fork 后没改写的页，每个
+        进程的 RSS 里都有一份。并行 ``lake build`` 的每个 ``lean`` 进程都映射
+        约 1 GB 的核心 ``.olean``，worker 一多，RSS 之和就是实际占用的数倍，
+        任务被误杀。PSS（``smaps_rollup``）把共享页按共享进程数分摊，整棵树
+        相加才接近它实际占用的内存。
+        """
+        base = f"{self.proc_root}/{pid}"
+        pss = _kb_field(f"{base}/smaps_rollup", "Pss:")
+        if pss is not None:
+            return pss
+        return _kb_field(f"{base}/status", "VmRSS:") or 0
+
+
+def _kb_field(path: str, key: str) -> int | None:
+    """``/proc`` 文件里 ``<key> <n> kB`` 一行的字节数；没有这一行或读不了时 None。"""
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            for line in handle:
+                if line.startswith(key):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def pid_alive(pid: int) -> bool:

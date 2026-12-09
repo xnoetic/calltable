@@ -53,8 +53,8 @@ def spawn(*, argv: list[str], cwd: str | Path, env: dict[str, str],
           soft_memory_bytes: int | None = None) -> TreeProcess:
     """启动任务进程。``argv`` 已经是可以直接 exec 的命令行。
 
-    ``soft_memory_bytes`` 只在没有 systemd 的 Linux 降级路径上生效：进程树
-    RSS 连续两次采样超过它就杀掉整棵树。
+    ``soft_memory_bytes`` 只在没有 systemd 的降级路径上生效：进程树内存
+    （Linux 按 PSS）连续两次采样超过它就杀掉整棵树。
     """
     if os.name == "nt":
         return _windows().spawn(argv=argv, cwd=cwd, env=env, job_id=job_id,

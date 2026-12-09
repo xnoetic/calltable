@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -184,6 +186,48 @@ class DirectTreeTests(unittest.TestCase):
             impl.sample()
         self.assertFalse(impl.exceeded)
 
+    def _fake_proc(self, files):
+        """假 ``/proc``：``{"<pid>/<name>": 内容}``。"""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        for name, text in files.items():
+            path = Path(tmp.name) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(text).lstrip(), encoding="ascii")
+        impl = proc_linux.DirectImpl(100)
+        impl.proc_root = tmp.name
+        return impl
+
+    STATUS = """
+        Name:   lean
+        VmRSS:      1000 kB
+    """
+
+    def test_memory_is_pss_when_smaps_rollup_is_readable(self):
+        impl = self._fake_proc({
+            "100/smaps_rollup": """
+                55d4c0a00000-7ffd5a1f9000 ---p 00000000 00:00 0  [rollup]
+                Rss:                1000 kB
+                Pss:                 250 kB
+                Pss_Dirty:           150 kB
+                Pss_Anon:            200 kB
+                Pss_File:             50 kB
+                Shared_Clean:        800 kB
+            """,
+            "100/status": self.STATUS,
+        })
+        self.assertEqual(impl._rss_bytes(100), 250 * 1024)
+
+    def test_memory_falls_back_to_vmrss_without_smaps_rollup(self):
+        # 老内核没有 smaps_rollup，或者无权读取别的用户的进程。
+        impl = self._fake_proc({"100/status": self.STATUS})
+        self.assertEqual(impl._rss_bytes(100), 1000 * 1024)
+
+    def test_memory_of_a_vanished_process_is_zero(self):
+        impl = self._fake_proc({"100/status": "Name:   lean"})
+        self.assertEqual(impl._rss_bytes(100), 0)
+        self.assertEqual(impl._rss_bytes(101), 0)
+
     @unittest.skipIf(__import__("os").name == "nt", "POSIX /proc only")
     def test_real_process_tree_memory_includes_children(self):
         script = textwrap.dedent("""
@@ -214,6 +258,53 @@ class DirectTreeTests(unittest.TestCase):
             finally:
                 tree.terminate(2)
                 tree.close()
+
+    @unittest.skipUnless(Path("/proc/self/smaps_rollup").exists(),
+                         "Linux smaps_rollup only")
+    def test_real_shared_file_pages_are_not_counted_once_per_process(self):
+        # 四个子进程 mmap 同一个 48 MB 文件（像并行的 lean 进程共享 .olean）：
+        # 每个进程的 VmRSS 都含整个文件，整棵树只应计一份。
+        size = 48 << 20
+        script = textwrap.dedent("""
+            import mmap, subprocess, sys, time
+            path = sys.argv[1]
+            if sys.argv[2:] == ["child"]:
+                with open(path, "rb") as handle:
+                    data = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                sum(data[i] for i in range(0, len(data), 4096))
+                print("ready", flush=True)
+                time.sleep(120)
+            children = [subprocess.Popen([sys.executable, __file__, path, "child"],
+                                         stdout=subprocess.PIPE)
+                        for _ in range(4)]
+            for child in children:
+                child.stdout.readline()
+            print("ready", flush=True)
+            time.sleep(120)
+        """)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "shared.py"
+            path.write_text(script, encoding="utf-8")
+            blob = Path(tmp) / "shared.bin"
+            blob.write_bytes(b"x" * size)
+            popen = subprocess.Popen(
+                [sys.executable, str(path), str(blob)],
+                stdout=subprocess.PIPE, start_new_session=True)
+            try:
+                self.assertEqual(popen.stdout.readline().strip(), b"ready")
+                impl = proc_linux.DirectImpl(popen.pid)
+                pids = impl._pids()
+                self.assertEqual(len(pids), 5)
+                rss = sum(proc_linux._kb_field(f"/proc/{pid}/status", "VmRSS:")
+                          or 0 for pid in pids)
+                current = impl.sample().mem_current
+                self.assertGreater(rss, 4 * size)
+                self.assertGreater(current, size * 3 // 4)
+                self.assertLess(current, rss - 2 * size)
+            finally:
+                os.killpg(popen.pid, signal.SIGKILL)
+                popen.wait(10)
+                popen.stdout.close()
 
 
 class PsSamplerTests(unittest.TestCase):

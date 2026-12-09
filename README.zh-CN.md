@@ -149,7 +149,7 @@ python -m calltable hub --config ~/.config/calltable/config.json
 # 看板：http://127.0.0.1:8091/?token=<token>
 ```
 
-在每台干活的机器上运行执行器（Linux 上有 `systemd-run --user --scope` 就用它，没有就用普通进程组）：
+在每台干活的机器上运行执行器（Linux 上有 `systemd-run --user --scope` 就用它，没有就用普通进程组；这时 `memory_max` 是软上限：执行器采样整棵进程树的内存，进程之间共享的页只算一份（PSS），连续两次采样超过上限就停止任务）：
 
 ```bash
 cp config.example.json config.exec.json   # 设置 exec_host、hub_url、token、runs_root
