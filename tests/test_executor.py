@@ -559,6 +559,23 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(started, [1])
         self.assertEqual(self.client.claims, [])
 
+    def test_claim_loop_schedules_background_cleanup_at_capacity(self):
+        self.config.raw["max_jobs"] = 1
+        active = mock.Mock()
+        active.is_alive.return_value = True
+        self.exec._active["job-running"] = active
+        self.exec._active_jobs.add("job-running")
+        self.exec.disk_status = lambda force=False: executor_module.disk.DiskStatus(
+            free=1, runs=0, min_free_gb=100, runs_max_gb=0, low=True,
+            reason="free 0.0GB < 100GB")
+        started = []
+        with mock.patch.object(self.exec, "request_disk_cleanup",
+                               side_effect=lambda: started.append(1) or True), \
+                mock.patch.object(executor_module, "print"):
+            self.exec._claim_loop()
+        self.assertEqual(started, [1])
+        self.assertEqual(self.client.claims, [])
+
     def test_cleanup_marker_records_completion_time(self):
         run_dir = self.root / "runs" / "job-done"
         run_dir.mkdir(parents=True)

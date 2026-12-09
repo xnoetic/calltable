@@ -374,8 +374,7 @@ class Executor:
                 live = {k: t for k, t in self._active.items() if t.is_alive()}
                 self._active = live
                 self._active_jobs = {k for k in self._active_jobs if k in live}
-                if len(live) >= self.config.max_jobs:
-                    return
+                at_capacity = len(live) >= self.config.max_jobs
             status = self.disk_status(force=bool(self._disk_status.low))
             if status.low:
                 # 清理放到后台线程，心跳/对账不能被 rmtree 拖住。
@@ -385,6 +384,8 @@ class Executor:
                     self._disk_warned_at = now_ts
                     print(f"[exec] disk_low: {status.reason}; not claiming "
                           "new jobs", file=sys.stderr, flush=True)
+                return
+            if at_capacity:
                 return
             if self.job_id:
                 try:
