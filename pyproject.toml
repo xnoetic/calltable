@@ -33,4 +33,4 @@ ct = "calltable.cli:main"
 packages = ["calltable"]
 
 [tool.setuptools.package-data]
-calltable = ["cloudrun_assets/*"]
+calltable = ["cloudrun_assets/*", "hall_assets/*"]

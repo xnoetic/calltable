@@ -48,6 +48,20 @@ Only the Python 3.12+ standard library, SQLite and the `git` CLI are required.
 </p>
 <p align="center"><sub>The built-in dashboard, shown with demo data. Its interface text is Chinese.</sub></p>
 
+<p align="center">
+  <img src="docs/images/hall.jpg" width="100%"
+       alt="The calltable hall: a split-flap board listing running, queued and finished jobs above the host plates, with a small ticket printer and a rubber stamp at the lower right.">
+</p>
+<p align="center"><sub>The same queue as a split-flap wall board at <code>/hall</code>, shown with demo data.</sub></p>
+
+`/hall` is the dashboard for a wall screen: a 3D split-flap board fed by the same
+`/api/state`. A new job prints a ticket, a finished one gets stamped. It needs
+WebGL2 (without it the page is a plain list of the same data), follows the
+reduced-motion setting, and takes `?demo=1` (a built-in 24 s demo loop that reads
+nothing from the hub), `?chrome=0` (hide the buttons) and `?q=0|1|2` (pin the
+render quality instead of adapting it). Logs, artifacts and cancelling stay in
+the dashboard at `/`.
+
 ## Contents
 
 * [Why a queue instead of just SSH](#why-a-queue-instead-of-just-ssh)
@@ -199,6 +213,7 @@ mkdir -p ~/.config/calltable
 cp config.example.json ~/.config/calltable/config.json   # edit hosts/token
 python -m calltable hub --config ~/.config/calltable/config.json
 # dashboard: http://127.0.0.1:8091/?token=<token>
+# wall board: http://127.0.0.1:8091/hall?token=<token>
 ```
 
 Run an executor on each worker machine (Linux uses `systemd-run --user --scope`

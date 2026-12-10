@@ -36,14 +36,11 @@ _STYLE = r"""<style>
     "Liberation Mono", monospace;
 
   --bg: #070a10;
-  --bg-glow-1: rgba(91, 168, 255, .13);
-  --bg-glow-2: rgba(155, 140, 255, .11);
-  --bg-glow-3: rgba(61, 220, 151, .07);
-  --grid-line: rgba(255, 255, 255, .028);
+  --bar-bg: #0a0e15;
 
-  --panel: rgba(19, 26, 37, .74);
+  --panel: #10161f;
   --panel-solid: #111927;
-  --panel-2: rgba(32, 43, 58, .66);
+  --panel-2: #18212d;
   --panel-3: rgba(255, 255, 255, .045);
   --term-bg: #06090e;
 
@@ -56,7 +53,7 @@ _STYLE = r"""<style>
   --dim-2: #7b8ca1;
 
   --accent: #5ba8ff;
-  --accent-2: #9b8cff;
+  --accent-2: #8cc2ff;
   --ok: #3ddc97;
   --bad: #ff7070;
   --warn: #f5b544;
@@ -75,7 +72,7 @@ _STYLE = r"""<style>
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, .28);
   --shadow: 0 16px 44px -24px rgba(0, 0, 0, .85), 0 1px 2px rgba(0, 0, 0, .3);
   --shadow-lift: 0 26px 60px -28px rgba(0, 0, 0, .9),
-    0 0 0 1px rgba(91, 168, 255, .16);
+    0 0 0 1px var(--line-2);
   --ease: cubic-bezier(.22, .82, .24, 1);
 }
 
@@ -83,14 +80,11 @@ _STYLE = r"""<style>
   :root {
     color-scheme: light;
     --bg: #eef2f8;
-    --bg-glow-1: rgba(59, 130, 246, .16);
-    --bg-glow-2: rgba(124, 92, 255, .12);
-    --bg-glow-3: rgba(16, 185, 129, .09);
-    --grid-line: rgba(15, 23, 42, .045);
+    --bar-bg: #ffffff;
 
-    --panel: rgba(255, 255, 255, .82);
+    --panel: #ffffff;
     --panel-solid: #ffffff;
-    --panel-2: rgba(241, 245, 251, .92);
+    --panel-2: #f1f5fb;
     --panel-3: rgba(15, 23, 42, .035);
     --term-bg: #0b1220;
 
@@ -103,7 +97,7 @@ _STYLE = r"""<style>
     --dim-2: #6a7a8e;
 
     --accent: #1f6feb;
-    --accent-2: #7048e8;
+    --accent-2: #1857c0;
     --ok: #0e9f6e;
     --bad: #d92c2c;
     --warn: #b7791f;
@@ -117,7 +111,7 @@ _STYLE = r"""<style>
 
     --shadow: 0 16px 40px -26px rgba(15, 23, 42, .45), 0 1px 2px rgba(15, 23, 42, .06);
     --shadow-lift: 0 24px 54px -30px rgba(15, 23, 42, .5),
-      0 0 0 1px rgba(31, 111, 235, .16);
+      0 0 0 1px var(--line-2);
     --shadow-sm: 0 1px 2px rgba(15, 23, 42, .07);
   }
 }
@@ -130,29 +124,11 @@ body {
   min-height: 100vh;
   color: var(--text);
   background-color: var(--bg);
-  background-image:
-    radial-gradient(1050px 620px at 88% -12%, var(--bg-glow-1), transparent 62%),
-    radial-gradient(820px 520px at 2% -4%, var(--bg-glow-2), transparent 58%),
-    radial-gradient(760px 480px at 55% 108%, var(--bg-glow-3), transparent 62%);
-  background-attachment: fixed;
   font-family: var(--font);
   font-size: 14px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-}
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background-image:
-    linear-gradient(var(--grid-line) 1px, transparent 1px),
-    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
-  background-size: 52px 52px;
-  -webkit-mask-image: radial-gradient(ellipse at 50% -10%, #000 10%, transparent 72%);
-  mask-image: radial-gradient(ellipse at 50% -10%, #000 10%, transparent 72%);
 }
 h1, h2, h3, h4, p { margin: 0; }
 [hidden] { display: none !important; }
@@ -189,12 +165,7 @@ code { color: var(--accent); font-size: .94em; letter-spacing: -.01em; }
   gap: 14px;
   padding: 11px 24px;
   border-bottom: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(8, 12, 19, .92), rgba(8, 12, 19, .66));
-  -webkit-backdrop-filter: blur(16px) saturate(1.3);
-  backdrop-filter: blur(16px) saturate(1.3);
-}
-@media (prefers-color-scheme: light) {
-  .topbar { background: linear-gradient(180deg, rgba(255, 255, 255, .9), rgba(255, 255, 255, .62)); }
+  background: var(--bar-bg);
 }
 .brand { display: flex; align-items: center; gap: 11px; color: inherit; }
 .brand:hover { color: inherit; }
@@ -202,29 +173,23 @@ code { color: var(--accent); font-size: .94em; letter-spacing: -.01em; }
   width: 36px;
   height: 36px;
   flex: 0 0 auto;
-  filter: drop-shadow(0 6px 16px rgba(91, 168, 255, .35));
-  transition: transform .5s var(--ease);
 }
-.brand:hover .brand-mark { transform: rotate(-6deg) scale(1.06); }
 .brand-mark .tile { fill-opacity: .13; }
 .brand-mark .edge { stroke-opacity: .5; }
 .brand-mark .st1 { stop-color: #6cb6ff; }
-.brand-mark .st2 { stop-color: #a99bff; }
+.brand-mark .st2 { stop-color: #6cb6ff; }
 @media (prefers-color-scheme: light) {
   .brand-mark .tile { fill-opacity: .09; }
   .brand-mark .edge { stroke-opacity: .9; }
   .brand-mark .st1 { stop-color: #2f7fe0; }
-  .brand-mark .st2 { stop-color: #7350e6; }
+  .brand-mark .st2 { stop-color: #2f7fe0; }
 }
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
 .brand-name {
   font-size: 17px;
   font-weight: 680;
   letter-spacing: -.015em;
-  background: linear-gradient(100deg, var(--text) 20%, var(--accent) 70%, var(--accent-2));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: var(--text);
 }
 .brand-sub { font-size: 11px; color: var(--dim-2); letter-spacing: .02em; }
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
@@ -386,8 +351,7 @@ main {
   width: 3px;
   height: 13px;
   border-radius: 2px;
-  background: linear-gradient(180deg, var(--accent), var(--accent-2));
-  box-shadow: 0 0 10px rgba(91, 168, 255, .55);
+  background: var(--accent);
 }
 .block-hint { color: var(--dim-2); font-size: 11.5px; }
 .only-narrow { display: none; }
@@ -406,25 +370,12 @@ main {
   padding: 13px 15px 12px;
   border-radius: var(--r);
   border: 1px solid var(--line);
-  background: linear-gradient(158deg, var(--panel-3), transparent 65%),
-    var(--panel);
+  background: var(--panel);
   box-shadow: var(--shadow);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
   animation: rise .5s var(--ease) both;
-  transition: border-color .25s var(--ease), transform .25s var(--ease);
+  transition: border-color .25s var(--ease);
 }
-.stat:hover { transform: translateY(-2px); border-color: var(--line-2); }
-.stat::after {
-  content: "";
-  position: absolute;
-  left: 15px;
-  right: 15px;
-  top: 0;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  opacity: .5;
-}
+.stat:hover { border-color: var(--line-2); }
 .stat-ico {
   position: absolute;
   top: 12px;
@@ -493,19 +444,6 @@ main {
   border-radius: var(--r-lg);
   background: var(--panel);
   box-shadow: var(--shadow);
-  -webkit-backdrop-filter: blur(12px) saturate(1.1);
-  backdrop-filter: blur(12px) saturate(1.1);
-}
-.card::before {
-  content: "";
-  position: absolute;
-  left: 18%;
-  right: 18%;
-  top: -1px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .26), transparent);
-  opacity: .7;
-  pointer-events: none;
 }
 .card.pad { padding: 15px 16px 16px; }
 .card-in { animation: rise .5s var(--ease) both; }
@@ -564,7 +502,7 @@ main {
   place-items: center;
   border-radius: 12px;
   border: 1px solid var(--line);
-  background: linear-gradient(155deg, var(--accent-bg), transparent 78%);
+  background: var(--accent-bg);
   color: var(--accent);
   transition: transform .3s var(--ease), box-shadow .3s var(--ease);
 }
@@ -648,26 +586,11 @@ main {
   height: 100%;
   width: 0;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), var(--accent-2));
-  box-shadow: 0 0 12px -2px rgba(91, 168, 255, .7);
+  background: var(--run);
   transition: width .65s var(--ease), background .35s var(--ease);
 }
-.bar > i::after {
-  content: "";
-  display: block;
-  height: 100%;
-  width: 100%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .35), transparent);
-  transform: translateX(-100%);
-  animation: sheen 3.6s var(--ease) infinite;
-  opacity: .5;
-}
-.bar.idle > i { background: transparent; box-shadow: none; }
-.bar.idle > i::after { animation: none; }
-.bar.full > i {
-  background: linear-gradient(90deg, var(--warn), var(--bad));
-  box-shadow: 0 0 12px -2px rgba(255, 112, 112, .6);
-}
+.bar.idle > i { background: transparent; }
+.bar.full > i { background: var(--warn); }
 .lock-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
 .lock-row:empty { display: none; }
 .host-foot {
@@ -776,8 +699,6 @@ main {
   box-shadow: var(--shadow);
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
 }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 thead th {
@@ -826,7 +747,7 @@ tr.row-flash td { animation: rowFlash .9s var(--ease); }
   padding: 30px 16px 34px;
   border: 1px dashed var(--line-2);
   border-radius: var(--r-lg);
-  background: linear-gradient(180deg, var(--panel-3), transparent);
+  background: var(--panel-3);
   color: var(--dim-2);
   text-align: center;
   font-size: 12.5px;
@@ -835,7 +756,6 @@ tr.row-flash td { animation: rowFlash .9s var(--ease); }
   width: 138px;
   height: 92px;
   color: var(--dim-2);
-  animation: floaty 7s ease-in-out infinite;
 }
 .empty-art .art-accent { color: var(--accent); }
 .empty strong { color: var(--text-2); font-weight: 600; font-size: 13px; }
@@ -881,7 +801,7 @@ tr.row-flash td { animation: rowFlash .9s var(--ease); }
   width: 320px;
   height: 320px;
   border-radius: 50%;
-  background: radial-gradient(circle, var(--accent-bg), transparent 62%);
+  background: none;
   pointer-events: none;
 }
 .hero-body { min-width: 0; position: relative; z-index: 1; }
@@ -914,7 +834,6 @@ tr.row-flash td { animation: rowFlash .9s var(--ease); }
 .hero-art[data-status="failed"], .hero-art[data-status="error"] { color: var(--bad); }
 .hero-art[data-status="timeout"], .hero-art[data-status="cancelled"] { color: var(--warn); }
 .hero-art[data-status="queued"] { color: var(--dim); }
-.hero-float { animation: floaty 8s ease-in-out infinite; }
 
 /* 取号 → 排队 → 叫号 步骤条 */
 .steps { display: flex; align-items: center; gap: 0; margin-top: 16px; flex-wrap: wrap; row-gap: 10px; }
@@ -1169,14 +1088,6 @@ pre.log:empty::before { content: "（暂无日志输出）"; color: #5d6b7c; }
   70% { box-shadow: 0 0 0 5px rgba(91, 168, 255, 0); }
   100% { box-shadow: 0 0 0 0 rgba(91, 168, 255, 0); }
 }
-@keyframes sheen {
-  0% { transform: translateX(-100%); }
-  55%, 100% { transform: translateX(220%); }
-}
-@keyframes floaty {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-5px); }
-}
 @keyframes dotPulse {
   0%, 100% { box-shadow: 0 0 0 3px var(--accent-bg); }
   50% { box-shadow: 0 0 0 7px transparent; }
@@ -1249,8 +1160,7 @@ pre.log:empty::before { content: "（暂无日志输出）"; color: #5d6b7c; }
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
   }
-  .pulse-dot, .pulse-dot::after, .run-dot, .empty-art, .hero-float,
-  .bar > i::after, .badge .ic-arc { animation: none !important; }}
+  .pulse-dot, .pulse-dot::after, .run-dot, .badge .ic-arc { animation: none !important; }}
 </style>"""
 
 # --------------------------------------------------------------------------
@@ -1262,7 +1172,7 @@ _BODY = r"""<header class="topbar">
       <defs>
         <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
           <stop class="st1" offset="0" stop-color="#6cb6ff"/>
-          <stop class="st2" offset="1" stop-color="#a99bff"/>
+          <stop class="st2" offset="1" stop-color="#6cb6ff"/>
         </linearGradient>
       </defs>
       <rect class="tile" x="1.5" y="1.5" width="37" height="37" rx="11" fill="url(#brandGrad)"/>
@@ -1281,6 +1191,10 @@ _BODY = r"""<header class="topbar">
       <i class="pulse-dot"></i><span class="state-txt">连接中…</span>
     </span>
     <span class="spinner" id="spin" aria-hidden="true" title="正在刷新"></span>
+    <a class="ghost-btn" id="hall-link" href="/hall" title="翻牌大屏：适合投到墙上的大屏幕">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="13" rx="2"/><path d="M3 11h18M9 4.5v13M15 4.5v13M8 20.5h8"/></svg>
+      <span class="hide-xs">叫号大屏</span>
+    </a>
     <a class="ghost-btn" id="beszel" href="#" target="_blank" rel="noreferrer">
       <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.8 12h3.4l2-5.2 3.2 10.4 2.2-6.4 1.6 3.2h3.8"/></svg>
       <span class="hide-xs">Beszel 监控</span>
@@ -2613,6 +2527,8 @@ window.addEventListener('hashchange', route);
   } else {
     document.getElementById('beszel').style.display = 'none';
   }
+  /* 带着 ?token= 进来的，去大屏时也带上 */
+  document.getElementById('hall-link').href = '/hall' + location.search;
   const input = document.getElementById('tokeninput');
   if (input) {
     input.addEventListener('keydown', function (event) {

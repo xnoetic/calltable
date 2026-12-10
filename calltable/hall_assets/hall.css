@@ -1,0 +1,134 @@
+/* calltable 叫号大屏: the 3D board fills the page; this sheet covers the small chrome around it. */
+:root {
+  color-scheme: dark;
+  --bg: #050505; --panel: #101113; --panel-2: #1a1b1e; --line: #3a3c41; --line-2: #6b6c70;
+  --ink: #f3eee2; --ink-2: #b8b2a5; --amber: #ffab1a;
+  --paper: #f6f2e9; --paper-2: #e9e4d7; --pen: #15181d; --pen-2: #4a4f57; --rule: #b9b4a8; --edge: #8d887c;
+  --ok: #0a7a55; --bad: #c22525; --run: #1b62d1; --late: #8f5c12; --err: #8f1d1d; --off: #555a61;
+  --wait: #f2b233; --wait-ink: #1a1204;
+  --font: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "Consolas", "SF Mono", ui-monospace, monospace;
+  --flap: "Bahnschrift", "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif;
+  --out: cubic-bezier(.22, 1, .36, 1);
+}
+/* Pairs that must hold; check with fleet's contrast.mjs --tokens <this file> --only-declared. */
+/* @contrast --ink --panel 4.5 */
+/* @contrast --ink-2 --panel 4.5 */
+/* @contrast --ink-2 --bg 4.5 */
+/* @contrast --line-2 --bg 3 */
+/* @contrast --amber --bg 3 */
+/* @contrast --pen --paper 4.5 */
+/* @contrast --pen-2 --paper 4.5 */
+/* @contrast --paper --pen 4.5 */
+/* @contrast --edge --paper 3 */
+/* @contrast --run --paper 3 */
+/* @contrast white --ok 4.5 */
+/* @contrast white --bad 4.5 */
+/* @contrast white --run 4.5 */
+/* @contrast white --late 4.5 */
+/* @contrast white --err 4.5 */
+/* @contrast white --off 4.5 */
+/* @contrast --wait-ink --wait 4.5 */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.5 var(--font); overflow: hidden; }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+
+#stage { position: fixed; inset: 0; }
+#stage canvas { display: block; width: 100%; height: 100%; }
+#focusbox { position: fixed; left: 0; top: 0; z-index: 2; transform-origin: 0 0; border: 2px solid var(--amber); border-radius: 6px;
+  box-shadow: 0 0 0 2px #000; pointer-events: none; }
+
+/* the text twin stays off-screen while the board is up; it is what assistive tech and the keyboard use */
+#mirror { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ------------------------------------------------------------------ bar */
+#bar { position: fixed; left: 16px; bottom: 16px; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-width: calc(100vw - 32px); }
+#status, .btn { display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border-radius: 8px;
+  background: var(--panel); border: 1px solid var(--line); font: inherit; font-size: 13px; }
+.btn { border-color: var(--line-2); }   /* a control's edge needs 3:1 against the stage; the status pill is not a control */
+#status { gap: 8px; color: var(--ink-2); }
+#status i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #35e08a; }
+#status[data-kind="wait"] i { background: #8b867b; }
+#status[data-kind="warn"] i { background: var(--amber); }
+#status[data-kind="bad"] i { background: #ff5a4a; }
+#status[data-kind="bad"], #status[data-kind="warn"] { color: var(--ink); }
+.btn { color: var(--ink); text-decoration: none; cursor: pointer;
+  transition: transform 140ms var(--out), border-color 140ms var(--out), background-color 140ms var(--out); }
+.btn:hover { border-color: var(--ink-2); background: var(--panel-2); }
+.btn:active { transform: scale(.97); }
+.btn[aria-pressed="true"] { border-color: var(--amber); color: #ffd58a; }
+body.bare #bar { display: none; }
+@media (pointer: coarse) { #status, .btn, .pbtn { min-height: 44px; } }
+
+/* ------------------------------------------------- dialogs: a paper ticket */
+dialog { width: 100%; max-width: min(440px, calc(100vw - 24px)); padding: 0; border: 0; background: transparent; color: var(--pen); overflow: visible; }
+dialog::backdrop { background: rgba(0, 0, 0, .64); }
+dialog :focus-visible { outline-color: var(--run); }
+.tk { position: relative; max-height: calc(100vh - 32px); overflow: auto; padding: 22px 24px 18px; border-radius: 14px; background: var(--paper); }
+dialog[open] .tk { animation: tk-in 200ms var(--out); }
+@keyframes tk-in { from { opacity: 0; transform: translateY(10px) scale(.98); } }
+@keyframes tk-fade { from { opacity: 0; } }
+#card .tk { --tear: 78%;
+  -webkit-mask: radial-gradient(circle 11px at 0 var(--tear), #0000 97%, #000) 0 0 / 51% 100% no-repeat,
+    radial-gradient(circle 11px at 100% var(--tear), #0000 97%, #000) 100% 0 / 51% 100% no-repeat;
+  mask: radial-gradient(circle 11px at 0 var(--tear), #0000 97%, #000) 0 0 / 51% 100% no-repeat,
+    radial-gradient(circle 11px at 100% var(--tear), #0000 97%, #000) 100% 0 / 51% 100% no-repeat; }
+.tk-brand { margin: 0; text-align: center; font-size: 12px; font-weight: 700; letter-spacing: .5em; text-indent: .5em; color: var(--pen-2); }
+.tk .tk-no { margin: 4px 0 6px; text-align: center; font: 700 52px/1.1 var(--flap); font-variant-numeric: tabular-nums; }
+.tk-state { display: flex; justify-content: center; align-items: center; gap: 10px; margin: 0 0 14px; font-size: 13px; color: var(--pen-2); }
+.tk dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
+.tk dt { color: var(--pen-2); }
+.tk dd { margin: 0; overflow-wrap: anywhere; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.tk-tear { margin: 16px -24px 12px; border-top: 2px dashed var(--rule); }
+.tk-id { margin: 0 0 12px; text-align: center; color: var(--pen-2); overflow-wrap: anywhere; }
+.tk-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.pbtn { display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--edge);
+  background: transparent; color: var(--pen); font: inherit; font-size: 13px; text-decoration: none; cursor: pointer;
+  transition: transform 140ms var(--out), background-color 140ms var(--out); }
+.pbtn:hover { background: var(--paper-2); }
+.pbtn:active { transform: scale(.97); }
+.pbtn.primary { border-color: var(--pen); background: var(--pen); color: var(--paper); }
+.pbtn.primary:hover { background: #2a2e35; }
+.tk h2 { margin: 0 0 8px; font-size: 18px; }
+.tk p { margin: 0 0 12px; }
+.tk label { display: block; margin: 0 0 6px; font-weight: 600; }
+.tk input { width: 100%; min-height: 40px; margin: 0 0 14px; padding: 0 10px; border: 1px solid var(--edge); border-radius: 8px;
+  background: #fff; color: var(--pen); font: 14px var(--mono); }
+
+.chip { display: inline-flex; align-items: center; min-height: 24px; padding: 0 10px; border-radius: 6px; background: var(--off);
+  color: #fff; font-size: 13px; font-weight: 700; white-space: nowrap; }
+.st-queued { background: var(--wait); color: var(--wait-ink); }
+.st-running { background: var(--run); }
+.st-succeeded { background: var(--ok); }
+.st-failed { background: var(--bad); }
+.st-timeout { background: var(--late); }
+.st-error { background: var(--err); }
+
+/* ---------------------------------- no WebGL2: the text twin is the page */
+body.flat { overflow: auto; }
+body.flat #stage, body.flat #focusbox, body.flat #calm, body.flat #fs, body.flat #rec { display: none; }
+body.flat #mirror { position: static; width: auto; height: auto; max-width: 980px; margin: 0 auto; padding: 24px 16px 96px;
+  overflow: visible; clip-path: none; white-space: normal; }
+#mirror h1 { margin: 0 0 8px; font-size: 22px; }
+#mirror h2 { margin: 28px 0 8px; font-size: 16px; }
+#mirror p { margin: 0 0 10px; color: var(--ink-2); }
+#mirror a { color: #8cc2ff; }
+#mirror table { display: block; width: 100%; overflow-x: auto; border-collapse: collapse; }
+#mirror caption { padding: 12px 0 6px; text-align: left; color: var(--ink-2); }
+#mirror th, #mirror td { padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+#mirror thead th { color: var(--ink-2); font-weight: 600; }
+#mirror ul { margin: 0; padding-left: 20px; }
+.mrow { min-height: 32px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); color: var(--ink);
+  font: 600 14px var(--mono); cursor: pointer; }
+.mrow:hover { background: var(--panel-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  dialog[open] .tk { animation: tk-fade 160ms linear; }
+  .btn, .pbtn { transition: none; }
+  .btn:active, .pbtn:active { transform: none; }
+}
+body.calm dialog[open] .tk { animation: tk-fade 160ms linear; }
