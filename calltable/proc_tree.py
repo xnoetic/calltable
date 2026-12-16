@@ -13,6 +13,13 @@ RSS。连续两次采样都超过 ``soft_limit_bytes`` 时置 ``exceeded``，由
 
 进程表条目的字段固定为 ``state`` / ``ppid`` / ``session`` / ``utime`` /
 ``stime``（utime+stime 用 tick 表示）。
+
+终止时除了进程组和父子闭包，还要找「掉队」的进程：自己 ``setsid`` 出去、父进程
+又已经退出的后代，既不在任务的进程组里，也接不上父子关系。任务启动时环境里带
+一个只属于这一次启动的 token（:data:`TREE_TOKEN_ENV`），后代默认继承；能读到
+别的进程环境的平台（Linux 的 ``/proc/<pid>/environ``）靠它把这些进程认出来。
+token 每次启动随机生成，别的任务（包括 job id 相同的另一次执行）的进程不会被
+认成自己的。
 """
 
 from __future__ import annotations
@@ -25,6 +32,9 @@ from .proc_types import Sample
 
 SIGTERM = getattr(signal, "SIGTERM", 15)
 SIGKILL = getattr(signal, "SIGKILL", 9)
+
+#: 任务进程环境里的启动 token：只用来在收尾时认出这一次启动留下的进程。
+TREE_TOKEN_ENV = "CALLTABLE_TREE_TOKEN"
 
 
 def clock_ticks() -> int:
@@ -42,8 +52,11 @@ class TreeSampler:
     #: 连续多少次采样超过软上限才动手（避免构建尖峰误杀）。
     MEMORY_LIMIT_STRIKES = 2
 
-    def __init__(self, pid: int, soft_limit_bytes: int | None = None):
+    def __init__(self, pid: int, soft_limit_bytes: int | None = None,
+                 token: str = ""):
         self.pid = pid
+        #: 这一次启动的 token（见模块文档）；空串表示不按 token 找掉队进程。
+        self.token = token
         self.soft_limit_bytes = int(soft_limit_bytes or 0)
         self.exceeded = False
         self._over_strikes = 0
@@ -110,26 +123,59 @@ class TreeSampler:
                       tasks=len(pids))
 
     # ---------------------------------------------------------- 终止
+    def _strays(self) -> list[int]:
+        """带着本次启动 token、却已经不在进程组和父子闭包里的进程。
+
+        默认没有办法找（macOS 的 ``ps`` 读不到别的进程的环境）；Linux 的
+        direct 模式在 ``proc_linux.DirectImpl`` 里实现。
+        """
+        return []
+
+    def _gone(self, pid: int) -> bool:
+        """这个进程已经不在跑了（不存在，或者只剩僵尸）。"""
+        return not alive(pid)
+
+    def _targets(self, strays: list[int] | None = None) -> list[int]:
+        """进程组之外还要逐个发信号的进程：父子闭包 + 掉队的。
+
+        ``strays`` 给了就用它，不再扫一遍所有进程的环境（一次 terminate 的两轮
+        信号之间不重扫）。
+        """
+        found: set[int] = set(strays or ())
+        for finder in ((self._pids,) if strays is not None
+                       else (self._pids, self._strays)):
+            try:
+                found.update(finder())
+            except Exception:  # pragma: no cover - 兜底：能杀多少杀多少
+                pass
+        found.discard(os.getpid())
+        return sorted(found)
+
     def terminate(self, grace: float) -> None:
         try:
-            pids = self._pids()
+            strays = list(self._strays())
         except Exception:  # pragma: no cover - 兜底
-            pids = []
+            strays = []
         for sig in (SIGTERM, SIGKILL):
+            targets = self._targets(strays)
+            group = True
             try:
                 os.killpg(self.pid, sig)
             except ProcessLookupError:
-                return
+                # 主进程已经退出、进程组空了：掉队的后代仍然要处理，不能就此返回。
+                group = False
             except PermissionError:
                 break
-            for pid in pids:
+            for pid in targets:
                 try:
                     os.kill(pid, sig)
                 except (ProcessLookupError, PermissionError):
                     pass
+            if not group and not targets:
+                return
             deadline = time.time() + grace
             while time.time() < deadline:
-                if not alive(self.pid):
+                if self._gone(self.pid) and all(self._gone(pid) for pid in targets):
                     return
                 time.sleep(0.1)
 
@@ -138,7 +184,7 @@ class TreeSampler:
             os.killpg(self.pid, SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        for pid in self._pids():
+        for pid in self._targets():
             try:
                 os.kill(pid, SIGKILL)
             except (ProcessLookupError, PermissionError):

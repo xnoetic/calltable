@@ -99,9 +99,17 @@ green result actually validated. calltable turns those into deterministic facts:
   cannot lose it; undelivered results are replayed before every heartbeat, and a
   restarted executor holds its first heartbeat (at most 5 minutes) until the
   previous instance's results are delivered — otherwise that heartbeat would reap
-  those jobs as `worker changed`.
+  those jobs as `worker changed`. An executor that finds the hub no longer
+  counts a job as its own (already settled, back in the queue, or claimed by
+  someone else) stops that job locally and reports nothing for it.
 * **Cancellation.** The whole process tree is killed (systemd scope / process
-  group on Linux, Job Object + `taskkill /T /F` on Windows).
+  group on Linux, Job Object + `taskkill /T /F` on Windows). The same happens
+  when a job ends: processes it left behind are terminated, including ones that
+  detached themselves from the job's process group (without systemd, Linux
+  finds them by a per-launch token in their environment). A leftover process
+  the executor cannot find does not keep the job `running`: the executor stops
+  reading the job's output after 15 s, records the result and says so in
+  `error`.
 
 ## How it works
 

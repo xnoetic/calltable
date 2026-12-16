@@ -5,7 +5,11 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import threading
 from dataclasses import dataclass
+
+#: close() 关任务 stdout 最多等这么久（见 TreeProcess.close）。
+STDOUT_CLOSE_SECONDS = 2.0
 
 
 @dataclass
@@ -69,7 +73,12 @@ class TreeProcess:
             except Exception:
                 pass
 
-    def close(self) -> None:
+    def close(self, close_stdout: bool = True) -> None:
+        """收掉实现持有的资源并关 stdout；任何一步出错都不往外抛。
+
+        ``close_stdout=False``：读日志的线程已经放弃等这条管道（还有进程占着
+        写端），它读到头时自己关；这里就不再起一个线程陪它一起卡着。
+        """
         if self._impl is not None:
             try:
                 self._impl.close()
@@ -81,8 +90,26 @@ class TreeProcess:
                 self.popen.wait(timeout=10)
         except Exception:
             pass
-        try:
-            if self.popen.stdout is not None:
-                self.popen.stdout.close()
-        except Exception:
-            pass
+        stream = self.popen.stdout
+        if stream is not None and close_stdout:
+            # 还有进程（脱离了进程组、没被杀掉的后代）占着管道的写端时，读日志
+            # 的线程卡在 read 里并握着缓冲对象的锁，close() 会一直等它——任务
+            # 就挂在收尾上了。放到后台线程里关，等一小会儿就走；管道读到头之后
+            # 那个线程自己把它关掉。
+            try:
+                closer = threading.Thread(target=_close_quietly, args=(stream,),
+                                          daemon=True,
+                                          name=f"close-stdout-{self.job_id}")
+                closer.start()
+                closer.join(timeout=STDOUT_CLOSE_SECONDS)
+            except Exception:
+                # 起不了线程（线程数到了上限）：不关了，对象回收时会关。close()
+                # 在任务收尾的 finally 里被调用，不能往外抛。
+                pass
+
+
+def _close_quietly(stream) -> None:
+    try:
+        stream.close()
+    except Exception:
+        pass

@@ -44,6 +44,16 @@ from .util import now, parse_size, valid_project_name
 
 LOG_CHUNK = 32 * 1024
 LOG_FLUSH_SECONDS = 0.8
+#: 任务的进程都收掉之后，最多再等这么久让日志管道读到头。还有进程占着管道
+#: （脱离了进程组、没能杀掉的后代）就不等了：任务照常结算，见 LogPump.finish。
+LOG_DRAIN_SECONDS = 15.0
+#: 本地用的收尾原因，不是 hub 的任务状态：hub 已经不认这条任务是本执行器在跑
+#: （已结算 / 放回了队列 / 换了执行者），本地停掉，不上报。
+REVOKED = "revoked"
+#: hub 的终态（与 db.TERMINAL 相同；执行器不引用 hub 侧的模块）。
+TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "error")
+#: provider 预留任务时写在 worker 上的占位前缀（与 db.PENDING_WORKER_PREFIX 相同）。
+PENDING_WORKER_PREFIX = "pending:"
 MAX_ARTIFACTS = 200
 MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
 ARTIFACT_SCAN_SECONDS = 60.0
@@ -330,6 +340,8 @@ class Executor:
         #: 它们送到（最多 INHERITED_RESULT_GRACE 秒）。
         self._inherited: set[str] = set()
         self._cancel_flags: dict[str, bool] = {}
+        #: 被 hub 撤回的在跑任务：job id → 原因。见 :meth:`_revoked_reason`。
+        self._revoked: dict[str, str] = {}
         self._watcher: threading.Thread | None = None
         self._disk_status: disk.DiskStatus = disk.DiskStatus()
         self._disk_checked_at = 0.0
@@ -407,7 +419,7 @@ class Executor:
         self._watcher.start()
 
     def _watch_loop(self) -> None:
-        """每 3 秒查一次在跑任务是否被取消（准备阶段也用它）。"""
+        """每 3 秒查一次在跑任务是否被取消或撤回（准备阶段也用它）。"""
         while not self._stop.wait(3):
             with self._lock:
                 jobs = list(self._active_jobs)
@@ -419,8 +431,46 @@ class Executor:
                     state = self.client.get_json(f"/api/jobs/{job_id}")
                 except (HubError, OSError, ValueError):
                     continue
-                if isinstance(state, dict) and state.get("cancel_requested"):
-                    self._cancel_flags[job_id] = True
+                self._note_job_state(job_id, state)
+
+    def _note_job_state(self, job_id: str, state) -> None:
+        """把 hub 上这条任务的现状记下来：取消请求、是否已被撤回。"""
+        if not isinstance(state, dict):
+            return
+        if state.get("cancel_requested"):
+            self._cancel_flags[job_id] = True
+        reason = self._revoked_reason(state)
+        if reason:
+            with self._lock:
+                # 只记还在本地跑的：收尾之后才到的查询结果不留垃圾。
+                if job_id in self._active_jobs:
+                    self._revoked.setdefault(job_id, reason)
+
+    def _revoked_reason(self, state: dict) -> str:
+        """hub 眼里这条任务已经不是本执行器在跑：返回原因；仍然是就返回空串。
+
+        hub 自己结算过（心跳对账、主机失联回收成 error）、把它放回了队列、或者
+        记在别的主机 / 别的执行器实例名下。这之后本地继续跑只是白占资源——
+        hub 已经放掉了它的槽位和锁，可能正往这台主机派下一个任务——结果也不会
+        再被采用。回答里没有 ``status``（旧 hub）时不做判断。
+        """
+        status = state.get("status")
+        if not status:
+            return ""
+        if status in TERMINAL_STATUSES:
+            detail = " ".join(str(state.get("error") or "").split())[:200]
+            return (f"the hub already settled it as {status}"
+                    + (f" ({detail})" if detail else ""))
+        if status != "running":
+            return f"the hub put it back in the queue (status {status})"
+        host = state.get("host")
+        if host and host != self.host:
+            return f"the hub now runs it on {host}"
+        worker = str(state.get("worker") or "")
+        if (worker and worker != self.worker_id
+                and not worker.startswith(PENDING_WORKER_PREFIX)):
+            return f"the hub now has it claimed by {worker}"
+        return ""
 
     def _start_housekeeping(self) -> None:
         thread = threading.Thread(target=self._janitor_loop, daemon=True,
@@ -734,10 +784,9 @@ class Executor:
         # 幂等：``run()`` 已经做过一次，直接调 ``_run_once``（测试、嵌入）时补上。
         self._recover_partial_pending_once()
         self.heartbeat()
-        if not self.job_id:
-            self._claim_loop()
-            return
         # 一次性执行器：任务跑多久就要心跳多久，否则 hub/provider 会当它失联。
+        # 不带 --job-id 的 --once 也一样：没有心跳，15 分钟后 hub 就按主机失联
+        # 把这条还在跑的任务回收成 error。
         done = threading.Event()
         interval = max(1.0, min(30.0, self.config.poll_interval * 10))
 
@@ -783,6 +832,7 @@ class Executor:
         deadline = time.time() + timeout
         outcome = {"status": "error", "exit_code": None, "error": ""}
         tree = None
+        pump = None
         try:
             mirror = self._mirror_for(job["project"])
             sha = job.get("sha") or ""
@@ -883,11 +933,22 @@ class Executor:
             # 主进程已退出时，孙进程可能还活着并占着 stdout。无条件收掉
             # 整个进程组/Job，管道才会 EOF；不能让后台进程拖住收尾。
             tree.terminate(2)
-            pump.finish()
+            drained = pump.finish()
             sampler.join(timeout=5)
             outcome = {"status": status, "exit_code": code, "error": limit_error}
 
-            notes = self._collect_artifacts(job_id, work, profile.get("artifacts") or [])
+            notes = []
+            if not drained:
+                # 进程组、父子闭包和带 token 的后代都收过了，管道还没读到头：
+                # 有认不出来的进程占着它。不等它，任务照常结算，留一句说明。
+                notes.append("a process the executor could not find still holds "
+                             "the job output; stopped reading the log after "
+                             f"{LOG_DRAIN_SECONDS:.0f}s")
+            # 被撤回的任务不收产物：hub 已经结算（或重新排队）了这条任务。看的
+            # 是撤回标记本身——主进程先退出、收尾期间才被撤回的也算。
+            if not self._revoked.get(job_id):
+                notes += self._collect_artifacts(job_id, work,
+                                                 profile.get("artifacts") or [])
             if notes:
                 extra = "; ".join(notes)
                 outcome["error"] = (f"{outcome['error']}; {extra}"
@@ -910,21 +971,33 @@ class Executor:
                 tree.terminate(3)
         finally:
             if tree is not None:
-                tree.close()
+                # 日志管道已经放弃等了（还有进程占着写端）：读线程读到头时自己
+                # 关，这里不再为它卡一个线程。
+                tree.close(close_stdout=not (pump is not None
+                                             and pump.abandoned.is_set()))
                 with self._lock:
                     self._running_procs.pop(job_id, None)
             with self._lock:
+                # hub 已经撤回的任务不上报（见 _revoked_reason）：不管本地是怎么
+                # 结束的，这份结果要么被拒收，要么（旧 hub）会盖掉 hub 自己的记录。
+                revoked = self._revoked.pop(job_id, "")
                 # 先记「未上报」再移出 active：两者之间的心跳不能漏报这条任务，
                 # 否则 hub 会按「心跳里没有」把它回收成 error。
-                self._unreported.add(job_id)
+                if not revoked:
+                    self._unreported.add(job_id)
                 self._active_jobs.discard(job_id)
                 self._cancel_flags.pop(job_id, None)
             try:
                 (run_dir / ".running").unlink()
             except OSError:
                 pass
-            self._finish(job_id, outcome)
-            self._schedule_cleanup(run_dir, outcome["status"])
+            if revoked:
+                print(f"[exec] {job_id}: stopped local work and reported "
+                      f"nothing: {revoked}", file=sys.stderr, flush=True)
+                self._schedule_cleanup(run_dir, "error")
+            else:
+                self._finish(job_id, outcome)
+                self._schedule_cleanup(run_dir, outcome["status"])
 
     # ------------------------------------------------------------ 准备阶段
     def _mirror_for(self, project: str) -> Path:
@@ -1005,12 +1078,13 @@ class Executor:
             state = self.client.get_json(f"/api/jobs/{job_id}", timeout=10)
         except (HubError, OSError, ValueError):
             return
-        if isinstance(state, dict) and state.get("cancel_requested"):
-            self._cancel_flags[job_id] = True
+        self._note_job_state(job_id, state)
 
     def _checkpoint(self, job_id: str, deadline: float, stage: str = "") -> None:
         if self._cancel_flags.get(job_id):
             raise Aborted("cancelled")
+        if self._revoked.get(job_id):
+            raise Aborted(REVOKED)
         # 用 >=：预算为 0（timeout=0）时必须立刻中止，不能靠时钟再走一格里。
         if time.time() >= deadline:
             raise Aborted("timeout")
@@ -1027,6 +1101,12 @@ class Executor:
         while True:
             code = tree.poll()
             if code is not None:
+                break
+            if self._revoked.get(job_id):
+                # hub 已经不认这条任务是本执行器在跑：停掉，不再占着主机。
+                status = REVOKED
+                error = self._revoked.get(job_id) or ""
+                tree.terminate(5)
                 break
             if getattr(tree, "soft_limit_exceeded", False):
                 # direct 模式没有 cgroup：采样连续两次超限后执行器自己动手。
@@ -1785,6 +1865,8 @@ class LogPump:
         self.buffer = bytearray()
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        #: finish() 等不到管道读到头：之后读到的数据直接丢。
+        self.abandoned = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.writer = threading.Thread(target=self._write, daemon=True)
 
@@ -1799,12 +1881,23 @@ class LogPump:
                     else self.stream.read(8192)
                 if not chunk:
                     break
+                if self.abandoned.is_set():
+                    # 没有人再上传了：接着读只是为了不让占着管道的进程被写满的
+                    # 管道卡住，数据不留（留着就是无上限地攒内存）。
+                    continue
                 with self.lock:
                     self.buffer.extend(chunk)
         except (OSError, ValueError):
             pass
         finally:
             self.stop_event.set()
+            if self.abandoned.is_set():
+                # 没有人等这条管道了，调用方也不会再来关：读到头（或读出错）
+                # 的时候自己关掉，把 fd 还回去。
+                try:
+                    self.stream.close()
+                except (OSError, ValueError):
+                    pass
 
     def _write(self) -> None:
         while True:
@@ -1833,8 +1926,22 @@ class LogPump:
                 else:
                     time.sleep(0.5 * (attempt + 1))
 
-    def finish(self) -> None:
-        self.reader.join(timeout=15)
+    def finish(self) -> bool:
+        """把已经读到的日志送完。返回管道是否读到了头。
+
+        最多等 :data:`LOG_DRAIN_SECONDS`：任务自己的进程都已经收掉了，还读不到
+        头说明有别的进程占着管道的写端。那就放弃——读线程留在后台把后续数据
+        读掉丢弃，管道关了它自己结束——不能让任务挂在这里。
+        """
+        self.reader.join(timeout=LOG_DRAIN_SECONDS)
+        drained = not self.reader.is_alive()
+        if not drained:
+            self.abandoned.set()
+            # 正好在这一刻读到头了：照常算读完，由调用方关管道（读线程可能
+            # 没看到标记；它看到了、已经关过也无妨）。
+            if not self.reader.is_alive():
+                drained = True
+                self.abandoned.clear()
         self.stop_event.set()
         self.writer.join(timeout=20)
         with self.lock:
@@ -1842,6 +1949,7 @@ class LogPump:
             self.buffer.clear()
         if leftover:
             self._post(leftover)
+        return drained
 
 
 def serve(config: Config, *, once: bool = False,

@@ -17,8 +17,10 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 
-from .proc_tree import SIGKILL, SIGTERM, TreeSampler, alive as _alive
+from .proc_tree import (SIGKILL, SIGTERM, TREE_TOKEN_ENV, TreeSampler,
+                        alive as _alive)
 from .proc_types import Sample, TreeProcess
 
 UNIT_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -185,6 +187,46 @@ class DirectImpl(TreeSampler):
                 continue
         return table
 
+    # ---------------------------------------------------------- 掉队进程
+    def _strays(self) -> list[int]:
+        """环境里带着本次启动 token 的进程（``/proc/<pid>/environ``）。
+
+        ``setsid`` 之后父进程又退出的后代不在进程组里、也接不上父子关系，
+        但环境是启动时继承下来的。读不了的（别的用户的进程、不可 dump 的
+        进程）跳过；自己换掉环境再 exec 的进程找不到，收尾有界由执行器保证。
+        """
+        if not self.token:
+            return []
+        wanted = f"{TREE_TOKEN_ENV}={self.token}".encode("ascii")
+        me = os.getpid()
+        found: list[int] = []
+        try:
+            names = os.listdir(self.proc_root)
+        except OSError:
+            return found
+        for name in names:
+            if not name.isdigit() or int(name) == me:
+                continue
+            try:
+                with open(f"{self.proc_root}/{name}/environ", "rb") as handle:
+                    entries = handle.read().split(b"\0")
+            except OSError:
+                continue
+            if wanted in entries:
+                found.append(int(name))
+        return found
+
+    def _gone(self, pid: int) -> bool:
+        """不存在，或者已经是僵尸（杀掉之后等着被收养它的进程回收）。"""
+        try:
+            with open(f"{self.proc_root}/{pid}/stat", encoding="ascii",
+                      errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            return True
+        _, _, rest = text.rpartition(")")
+        return rest.split()[:1] == ["Z"]
+
     def _rss_bytes(self, pid: int) -> int:
         """单个进程计入软上限的内存：优先 PSS，读不到时退回 VmRSS。
 
@@ -249,10 +291,14 @@ def spawn_systemd(*, argv: list[str], cwd, env, job_id: str,
 
 def spawn_direct(*, argv: list[str], cwd, env, job_id: str,
                  soft_limit_bytes: int | None = None) -> TreeProcess:
+    # 没有 cgroup 可以兜底：给这一次启动一个随机 token，收尾时按它找出已经
+    # 脱离进程组的后代（见 proc_tree 的模块文档）。
+    token = uuid.uuid4().hex
     popen = subprocess.Popen(
-        argv, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, start_new_session=True,
+        argv, cwd=str(cwd), env={**env, TREE_TOKEN_ENV: token},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     )
     proc = TreeProcess(popen, job_id)
-    proc.attach_impl(DirectImpl(popen.pid, soft_limit_bytes=soft_limit_bytes))
+    proc.attach_impl(DirectImpl(popen.pid, soft_limit_bytes=soft_limit_bytes,
+                                token=token))
     return proc
