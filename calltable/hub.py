@@ -27,7 +27,6 @@ from pathlib import Path
 from . import RULES_CLIENT_VERSION, __version__, gitops
 from .config import Config
 from .dashboard import render_page
-from .hall import render_page as render_hall
 from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
                  FINISH_NOT_RUNNING, FINISH_OTHER_OWNER, FINISH_RECORDED,
                  FINISH_UNKNOWN, QUEUED, TERMINAL, IdempotencyConflict, Store)
@@ -1081,12 +1080,16 @@ class Handler(BaseHTTPRequestHandler):
                         "signature_version": "v1" if self.hub.config.webhook_secret else "",
                     },
                     "time": iso(now())})
-            if path in ("/", "/hall"):
+            if path == "/":
                 token = (self.query.get("token") or [""])[0]
                 injected = token if token == self.hub.config.token_value else ""
-                page = (render_hall(injected) if path == "/hall"
-                        else render_page(injected, self.hub.config.beszel_url))
+                page = render_page(injected, self.hub.config.beszel_url)
                 return self._send(200, page, ctype="text/html; charset=utf-8")
+            if path == "/hall":
+                qs = urllib.parse.urlparse(self.path).query
+                target = f"/?{qs}" if qs else "/"
+                return self._send(302, b"", ctype="text/plain; charset=utf-8",
+                                  headers={"Location": target})
 
             match = re.fullmatch(r"/api/jobs/([^/]+)/artifacts/(.+)", path)
             if match and not self._authorized():

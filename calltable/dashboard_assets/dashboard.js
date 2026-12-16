@@ -1,0 +1,1942 @@
+(function () {
+  'use strict';
+
+  const BOOT = window.__CT_BOOT__ || { token: '', beszel: '' };
+  const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  /* ---------------------------------------------------------------- state */
+  const app = {
+    conn: 'connecting',       // connecting | online | offline | auth
+    sse: 'idle',              // idle | connecting | open | backoff | unsupported
+    sseAbort: null,
+    sseRetryMs: 1000,
+    sseTimer: null,
+    sseLastId: '',
+    pollBusy: false,
+    pollTimer: null,
+    stateRefreshTimer: null,
+    hadData: false,
+    lastState: null,
+    filterStatus: 'all',      // all | running | failed | succeeded
+    filterQuery: '',
+    openJobId: null,
+    openHostModal: null,
+    prevJobs: new Map(),      // id -> status
+    prevHosts: new Map(),     // name -> { online, disk_low, draining }
+    feed: [],
+    feedSeen: new Set(),
+    feedBooted: false,
+  };
+
+  const detail = {
+    id: null,
+    busy: false,
+    follow: true,
+    logOffset: 0,
+    logText: '',
+    samples: [],
+    job: null,
+    missing: false,
+    cancelStage: 'idle',      // idle | confirm | busy
+    cancelMsg: '',
+    copyDone: false,
+    copyTimer: null,
+    dlMsg: {},                // name -> status text
+  };
+
+  /* --------------------------------------------------------------- helpers */
+  function $(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function setText(el, text) {
+    if (!el) return;
+    const next = text == null ? '' : String(text);
+    if (el.textContent !== next) el.textContent = next;
+  }
+
+  function shortId(id) {
+    return String(id || '').replace(/^job-/, '');
+  }
+
+  function compactId(id) {
+    const s = shortId(id);
+    const m = s.match(/^\d{14}-([0-9a-fA-F]{4,})$/);
+    return m ? '#' + m[1] : s;
+  }
+
+  function fmtDur(sec) {
+    if (sec == null || isNaN(sec)) return '–';
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return sec + 's';
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return m + 'm' + String(s).padStart(2, '0') + 's';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h' + String(m % 60).padStart(2, '0') + 'm';
+    return Math.floor(h / 24) + 'd' + (h % 24) + 'h';
+  }
+
+  function fmtEst(sec) {
+    return sec == null ? '未知' : fmtDur(sec);
+  }
+
+  function fmtBytes(n) {
+    if (!n) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return n.toFixed(i ? 1 : 0) + ' ' + units[i];
+  }
+
+  function fmtClock(tsOrDate) {
+    const d = tsOrDate instanceof Date ? tsOrDate : new Date(tsOrDate * 1000);
+    const p = function (v) { return String(v).padStart(2, '0'); };
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '–';
+    const d = new Date(ts * 1000);
+    const p = function (v) { return String(v).padStart(2, '0'); };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+      ' ' + fmtClock(d);
+  }
+
+  function fmtAgo(ts) {
+    if (!ts) return '–';
+    const d = Math.max(0, Date.now() / 1000 - ts);
+    if (d < 5) return '刚刚';
+    if (d < 90) return Math.round(d) + 's前';
+    if (d < 3600) return Math.round(d / 60) + 'm前';
+    if (d < 86400) return Math.round(d / 3600) + 'h前';
+    return Math.round(d / 86400) + 'd前';
+  }
+
+  function dayStamp(ts) {
+    const d = new Date(ts * 1000);
+    return d.getFullYear() + '/' + d.getMonth() + '/' + d.getDate();
+  }
+
+  function isFailure(status) {
+    return status === 'failed' || status === 'timeout' || status === 'error';
+  }
+
+  function isTerminal(status) {
+    return status === 'succeeded' || isFailure(status) || status === 'cancelled';
+  }
+
+  const STATUS = {
+    queued:    { label: '排队', cls: 'st-queued',  lvl: 'WAIT', lvlCls: 'lvl-warn' },
+    running:   { label: '运行', cls: 'st-running', lvl: 'RUN',  lvlCls: 'lvl-run'  },
+    succeeded: { label: '成功', cls: 'st-ok',      lvl: 'OK',   lvlCls: 'lvl-ok'   },
+    failed:    { label: '失败', cls: 'st-bad',     lvl: 'FAIL', lvlCls: 'lvl-bad'  },
+    timeout:   { label: '超时', cls: 'st-warn',    lvl: 'TIME', lvlCls: 'lvl-warn' },
+    cancelled: { label: '取消', cls: 'st-warn',    lvl: 'CANC', lvlCls: 'lvl-warn' },
+    error:     { label: '错误', cls: 'st-bad',     lvl: 'ERR',  lvlCls: 'lvl-bad'  },
+  };
+
+  function statusMeta(st) {
+    return STATUS[st] || { label: st || '未知', cls: '', lvl: 'INFO', lvlCls: 'lvl-info' };
+  }
+
+  function statusBadge(st, exitCode) {
+    const m = statusMeta(st);
+    const showCode = (st === 'failed' || st === 'error') &&
+      exitCode != null && exitCode !== '' && exitCode !== 0;
+    const code = showCode ? ' ' + esc(exitCode) : '';
+    return '<span class="st-badge ' + m.cls + '"><i class="st-dot" aria-hidden="true"></i>' +
+      esc(m.label) + code + '</span>';
+  }
+
+  /* ----------------------------------------------------------------- theme */
+  const THEME_ICONS = {
+    auto: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></svg>',
+    dark: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>',
+    light: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  };
+  const THEME_LABELS = { auto: '自动', dark: '暗色', light: '亮色' };
+
+  function currentThemePref() {
+    try {
+      const t = localStorage.getItem('calltable_theme');
+      return (t === 'dark' || t === 'light') ? t : 'auto';
+    } catch (e) { return 'auto'; }
+  }
+
+  function applyTheme(pref) {
+    if (pref === 'dark' || pref === 'light') {
+      document.documentElement.dataset.theme = pref;
+      try { localStorage.setItem('calltable_theme', pref); } catch (e) {}
+    } else {
+      delete document.documentElement.dataset.theme;
+      try { localStorage.removeItem('calltable_theme'); } catch (e) {}
+      pref = 'auto';
+    }
+    const ico = $('theme-ico');
+    if (ico) ico.innerHTML = THEME_ICONS[pref];
+    setText($('theme-lbl'), THEME_LABELS[pref]);
+    const btn = $('theme-btn');
+    if (btn) btn.setAttribute('aria-label', '主题：' + THEME_LABELS[pref]);
+  }
+
+  function cycleTheme() {
+    const order = ['auto', 'dark', 'light'];
+    const cur = currentThemePref();
+    applyTheme(order[(order.indexOf(cur) + 1) % order.length]);
+  }
+
+  /* ------------------------------------------------------------------ rail */
+  function applyRail(open) {
+    const ws = $('workspace');
+    const btn = $('rail-btn');
+    if (ws) ws.dataset.rail = open ? 'open' : 'collapsed';
+    if (btn) btn.setAttribute('aria-pressed', open ? 'true' : 'false');
+    try { localStorage.setItem('calltable_rail', open ? 'open' : 'collapsed'); } catch (e) {}
+  }
+
+  /* ------------------------------------------------------------------- api */
+  function tok() {
+    if (BOOT.token) return BOOT.token;
+    try { return localStorage.getItem('calltable_token') || ''; } catch (e) { return ''; }
+  }
+
+  function showTokenBox(focus) {
+    const box = $('tokenbox');
+    if (!box) return;
+    box.hidden = false;
+    if (focus) {
+      const inp = $('tokeninput');
+      if (inp) { inp.focus(); inp.select(); }
+    }
+  }
+
+  function hideTokenBox() {
+    const box = $('tokenbox');
+    if (box) box.hidden = true;
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, opts.headers || {});
+    const t = tok();
+    if (t) headers['Authorization'] = 'Bearer ' + t;
+    opts.headers = headers;
+    return fetch(path, opts).then(function (r) {
+      if (r.status === 401) {
+        setConn('auth', '需令牌');
+        showTokenBox(false);
+        stopSSE();
+        throw new Error('unauthorized');
+      }
+      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      return r;
+    });
+  }
+
+  function setConn(state, label) {
+    app.conn = state;
+    const el = $('conn');
+    if (!el) return;
+    el.dataset.state = state;
+    const defaults = { connecting: '连接中', online: '在线', offline: '离线', auth: '需令牌' };
+    setText(el.querySelector('.conn-txt'), label || defaults[state] || state);
+  }
+
+  function setSseState(state) {
+    app.sse = state;
+    const labels = {
+      idle: '轮询',
+      connecting: '连接中',
+      open: 'SSE',
+      backoff: '重连中',
+      unsupported: '轮询',
+    };
+    setText($('sse-state'), labels[state] || '轮询');
+    setText($('foot-chan'), state === 'open' ? 'SSE · 3s 校准' : '3s 轮询');
+  }
+
+  /* ------------------------------------------------------------------- sse */
+  function stopSSE() {
+    clearTimeout(app.sseTimer);
+    app.sseTimer = null;
+    if (app.sseAbort) {
+      app.sseAbort.abort();
+      app.sseAbort = null;
+    }
+    if (app.sse !== 'unsupported') setSseState('idle');
+  }
+
+  function scheduleSSE() {
+    if (document.hidden || app.conn === 'auth' || app.sse === 'unsupported') return;
+    clearTimeout(app.sseTimer);
+    setSseState('backoff');
+    const delay = app.sseRetryMs;
+    app.sseRetryMs = Math.min(20000, Math.round(app.sseRetryMs * 1.8));
+    app.sseTimer = setTimeout(startSSE, delay);
+  }
+
+  function handleSseFrame(eventType, id, dataStr) {
+    if (id) app.sseLastId = id;
+    if (!dataStr) return;
+    let payload;
+    try { payload = JSON.parse(dataStr); } catch (e) { return; }
+    const job = payload && payload.job;
+    if (!job || !job.id) return;
+    const ts = payload.created_at ? (Date.parse(payload.created_at) / 1000) : (Date.now() / 1000);
+    const key = 'sse:' + (payload.event_id || (eventType + ':' + job.id + ':' + job.status));
+    let lvl = 'INFO', lvlCls = 'lvl-info', text = '';
+    const tag = job.project + ' ' + compactId(job.id) + (job.label ? ' · ' + job.label : '');
+    if (eventType === 'job.queued') {
+      lvl = 'WAIT'; lvlCls = 'lvl-warn';
+      text = tag + ' @ ' + (job.host || '');
+    } else if (eventType === 'job.started') {
+      lvl = 'RUN'; lvlCls = 'lvl-run';
+      text = tag + ' @ ' + (job.host || '');
+    } else if (eventType === 'job.requeued') {
+      lvl = 'WARN'; lvlCls = 'lvl-warn';
+      text = tag + ' 放回队列';
+    } else if (eventType === 'job.finished') {
+      const m = statusMeta(job.status);
+      lvl = m.lvl; lvlCls = m.lvlCls;
+      const dur = job.started && job.finished ? ' (' + fmtDur(job.finished - job.started) + ')' : '';
+      text = tag + dur;
+    } else {
+      text = compactId(job.id) + ' ' + eventType;
+    }
+    pushFeed({ key: key, ts: ts, lvl: lvl, lvlCls: lvlCls, text: text, jobId: job.id });
+    clearTimeout(app.stateRefreshTimer);
+    app.stateRefreshTimer = setTimeout(function () {
+      refreshState();
+      if (app.openJobId === job.id) refreshDetail(true);
+    }, 160);
+  }
+
+  function startSSE() {
+    if (document.hidden || app.conn === 'auth') return;
+    if (typeof AbortController === 'undefined' || !window.ReadableStream || !window.TextDecoder) {
+      setSseState('unsupported');
+      return;
+    }
+    if (app.sse === 'open' || app.sse === 'connecting') return;
+    stopSSE();
+    setSseState('connecting');
+    const ctrl = new AbortController();
+    app.sseAbort = ctrl;
+    const headers = {};
+    const t = tok();
+    if (t) headers['Authorization'] = 'Bearer ' + t;
+    if (app.sseLastId) headers['Last-Event-ID'] = app.sseLastId;
+
+    fetch('/api/events', { headers: headers, signal: ctrl.signal }).then(function (resp) {
+      if (resp.status === 401) {
+        setConn('auth', '需令牌');
+        showTokenBox(false);
+        stopSSE();
+        return;
+      }
+      if (!resp.ok || !resp.body) throw new Error('sse ' + resp.status);
+      app.sseRetryMs = 1000;
+      setSseState('open');
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let evType = 'message', evId = '', evData = [];
+
+      function pump() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) {
+            if (app.sseAbort === ctrl) scheduleSSE();
+            return;
+          }
+          buf += decoder.decode(chunk.value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || '';
+          lines.forEach(function (line) {
+            if (line === '') {
+              if (evData.length) handleSseFrame(evType, evId, evData.join('\n'));
+              evType = 'message'; evId = ''; evData = [];
+            } else if (line[0] === ':') {
+              return;
+            } else {
+              const idx = line.indexOf(':');
+              const field = idx < 0 ? line : line.slice(0, idx);
+              const val = idx < 0 ? '' : line.slice(idx + 1).replace(/^ /, '');
+              if (field === 'event') evType = val;
+              else if (field === 'id') evId = val;
+              else if (field === 'data') evData.push(val);
+            }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') return;
+      if (app.sseAbort === ctrl) {
+        app.sseAbort = null;
+        scheduleSSE();
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------ feed */
+  function pushFeed(entry) {
+    if (entry.key && app.feedSeen.has(entry.key)) return;
+    if (entry.key) app.feedSeen.add(entry.key);
+    app.feed.unshift(entry);
+    if (app.feed.length > 80) app.feed.length = 80;
+    renderFeed();
+  }
+
+  function diffFeedFromState(state) {
+    const hosts = state.hosts || [];
+    const allJobs = (state.jobs || []).concat(state.queued || []);
+    const byId = new Map();
+    allJobs.forEach(function (j) { byId.set(j.id, j); });
+
+    if (!app.feedBooted) {
+      app.feedBooted = true;
+      const seed = [];
+      hosts.forEach(function (h) {
+        app.prevHosts.set(h.name, { online: !!h.online, disk_low: !!h.disk_low, draining: !!h.draining });
+        if (!h.online) {
+          seed.push({ key: 'init:off:' + h.name, ts: h.last_seen || state.server_time,
+            lvl: 'ERR', lvlCls: 'lvl-bad', text: h.name + ' 离线', hostName: h.name });
+        } else if (h.disk_low) {
+          seed.push({ key: 'init:disk:' + h.name, ts: h.last_seen || state.server_time,
+            lvl: 'WARN', lvlCls: 'lvl-warn', text: h.name + ' 磁盘紧张', hostName: h.name });
+        } else if (h.draining) {
+          seed.push({ key: 'init:drain:' + h.name, ts: h.last_seen || state.server_time,
+            lvl: 'WARN', lvlCls: 'lvl-warn', text: h.name + ' 排空中', hostName: h.name });
+        }
+      });
+      const recent = Array.from(byId.values()).sort(function (a, b) {
+        return (b.finished || b.started || b.created || 0) - (a.finished || a.started || a.created || 0);
+      }).slice(0, 14);
+      recent.forEach(function (j) {
+        app.prevJobs.set(j.id, j.status);
+        const m = statusMeta(j.status);
+        const ts = j.finished || j.started || j.created || state.server_time;
+        const dur = (j.started && j.finished) ? ' (' + fmtDur(j.finished - j.started) + ')' : '';
+        seed.push({
+          key: 'init:job:' + j.id + ':' + j.status,
+          ts: ts,
+          lvl: m.lvl,
+          lvlCls: m.lvlCls,
+          text: j.project + ' ' + compactId(j.id) + (j.label ? ' · ' + j.label : '') + dur,
+          jobId: j.id,
+        });
+      });
+      byId.forEach(function (j) { app.prevJobs.set(j.id, j.status); });
+      seed.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+      seed.forEach(function (item) {
+        if (!app.feedSeen.has(item.key)) {
+          app.feedSeen.add(item.key);
+          app.feed.push(item);
+        }
+      });
+      renderFeed();
+      return;
+    }
+
+    hosts.forEach(function (h) {
+      const prev = app.prevHosts.get(h.name);
+      const cur = { online: !!h.online, disk_low: !!h.disk_low, draining: !!h.draining };
+      if (prev) {
+        if (prev.online !== cur.online) {
+          pushFeed({
+            key: 'host:on:' + h.name + ':' + cur.online + ':' + Math.floor(Date.now() / 5000),
+            ts: state.server_time || Date.now() / 1000,
+            lvl: cur.online ? 'OK' : 'ERR',
+            lvlCls: cur.online ? 'lvl-ok' : 'lvl-bad',
+            text: h.name + (cur.online ? ' 恢复在线' : ' 离线'),
+            hostName: h.name,
+          });
+        }
+        if (!prev.disk_low && cur.disk_low) {
+          pushFeed({
+            key: 'host:disk:' + h.name + ':' + Math.floor(Date.now() / 10000),
+            ts: state.server_time || Date.now() / 1000,
+            lvl: 'WARN', lvlCls: 'lvl-warn',
+            text: h.name + ' 磁盘紧张', hostName: h.name,
+          });
+        }
+      }
+      app.prevHosts.set(h.name, cur);
+    });
+
+    byId.forEach(function (j) {
+      const prev = app.prevJobs.get(j.id);
+      if (prev && prev !== j.status && app.sse !== 'open') {
+        const m = statusMeta(j.status);
+        const dur = (j.started && j.finished) ? ' (' + fmtDur(j.finished - j.started) + ')' : '';
+        pushFeed({
+          key: 'poll:job:' + j.id + ':' + j.status,
+          ts: j.finished || j.started || j.created || Date.now() / 1000,
+          lvl: m.lvl, lvlCls: m.lvlCls,
+          text: j.project + ' ' + compactId(j.id) + (j.label ? ' · ' + j.label : '') + dur,
+          jobId: j.id,
+        });
+      }
+      app.prevJobs.set(j.id, j.status);
+    });
+  }
+
+  function renderFeed() {
+    const box = $('feed');
+    if (!box) return;
+    if (!app.feed.length) {
+      box.innerHTML = '<div class="feed-empty">暂无动态</div>';
+      return;
+    }
+    box.innerHTML = app.feed.map(function (item) {
+      const link = item.jobId || item.hostName;
+      const attrs = item.jobId
+        ? ' data-open-job="' + esc(item.jobId) + '"'
+        : (item.hostName ? ' data-focus-host="' + esc(item.hostName) + '"' : '');
+      const tag = link ? 'button' : 'div';
+      const typeAttr = link ? ' type="button"' : '';
+      return '<' + tag + typeAttr + ' class="feed-item' + (link ? ' is-link' : '') + '"' + attrs +
+        ' title="' + esc(item.text) + '">' +
+        '<span class="feed-ts num">' + esc(fmtClock(item.ts || Date.now() / 1000)) + '</span>' +
+        '<span class="feed-lvl ' + esc(item.lvlCls) + '">' + esc(item.lvl) + '</span>' +
+        '<span class="feed-txt">' + esc(item.text) + '</span>' +
+        '</' + tag + '>';
+    }).join('');
+  }
+
+  /* ------------------------------------------------------------------ kpis */
+  function countToday(jobs, statuses) {
+    const today = dayStamp(Date.now() / 1000);
+    let n = 0;
+    (jobs || []).forEach(function (j) {
+      if (statuses.indexOf(j.status) < 0) return;
+      const ts = j.finished || j.created;
+      if (ts && dayStamp(ts) === today) n++;
+    });
+    return n;
+  }
+
+  function patchKpis(state) {
+    const hosts = state.hosts || [];
+    const online = hosts.filter(function (h) { return h.online; }).length;
+    const running = (state.running || []).length;
+    const queued = (state.queued || []).length;
+    const okToday = countToday(state.jobs, ['succeeded']);
+    const badToday = countToday(state.jobs, ['failed', 'timeout', 'error']);
+
+    const elRun = $('kpi-running');
+    setText(elRun, running);
+    elRun.parentElement.dataset.tone = running ? 'run' : '';
+
+    const elQueue = $('kpi-queued');
+    setText(elQueue, queued);
+    elQueue.parentElement.dataset.tone = queued ? 'warn' : '';
+
+    const elHosts = $('kpi-hosts');
+    setText(elHosts, online + '/' + hosts.length);
+    elHosts.parentElement.dataset.tone = !hosts.length ? '' : (online < hosts.length ? 'bad' : 'ok');
+
+    const elToday = $('kpi-today');
+    if (badToday > 0) {
+      elToday.innerHTML = esc(okToday) + '<span class="kpi-sep">/</span><span class="kpi-bad">' + esc(badToday) + '</span>';
+      elToday.parentElement.dataset.tone = 'bad';
+    } else {
+      setText(elToday, okToday);
+      elToday.parentElement.dataset.tone = okToday ? 'ok' : '';
+    }
+  }
+
+  /* ---------------------------------------------------------------- alerts */
+  function patchAlerts(state, errMsg) {
+    const bar = $('alertbar');
+    if (!bar) return;
+    const items = [];
+    let severe = false;
+
+    if (errMsg) {
+      severe = true;
+      items.push('<span class="alert-item">' + esc(errMsg) + '</span>');
+    }
+    if (state && state.hosts) {
+      state.hosts.forEach(function (h) {
+        if (!h.online) {
+          severe = true;
+          items.push('<span class="alert-item"><button type="button" class="alert-link" data-focus-host="' +
+            esc(h.name) + '">' + esc(h.name) + '</button> 离线</span>');
+        } else if (h.disk_low) {
+          severe = true;
+          const r = (h.system && h.system.disk_reason) ? ' (' + h.system.disk_reason + ')' : '';
+          items.push('<span class="alert-item"><button type="button" class="alert-link" data-focus-host="' +
+            esc(h.name) + '">' + esc(h.name) + '</button> 盘紧' + esc(r) + '</span>');
+        } else if (h.draining) {
+          items.push('<span class="alert-item"><button type="button" class="alert-link" data-focus-host="' +
+            esc(h.name) + '">' + esc(h.name) + '</button> 排空中</span>');
+        }
+      });
+    }
+
+    if (!items.length) {
+      bar.hidden = true;
+      bar.innerHTML = '';
+      return;
+    }
+    bar.hidden = false;
+    bar.classList.toggle('is-warn', !severe);
+    bar.innerHTML = '<span class="tag ' + (severe ? 'tag-bad' : 'tag-warn') + '">' +
+      (severe ? '告警' : '注意') + '</span>' +
+      items.join('<span class="sep" aria-hidden="true">·</span>');
+  }
+
+  /* ----------------------------------------------------------------- hosts */
+  function slotCellsHtml(used, limit) {
+    const cap = Math.max(0, Number(limit) || 0);
+    const cur = Math.max(0, Number(used) || 0);
+    const full = cap > 0 && cur >= cap;
+    const count = cap <= 12 ? cap : 12;
+    const lit = cap <= 12 ? Math.min(cur, cap) : (cap ? Math.min(12, Math.round(cur / cap * 12)) : 0);
+    let out = '';
+    for (let i = 0; i < count; i++) {
+      const cls = i < lit ? (full ? 'cell full' : 'cell on') : 'cell';
+      out += '<i class="' + cls + '" aria-hidden="true"></i>';
+    }
+    return out;
+  }
+
+  function hostStateClass(host) {
+    if (!host.online) return 'state-offline';
+    if (host.disk_low) return 'state-bad';
+    const slots = host.slots || {};
+    const used = host.used || {};
+    const anyFull = Object.keys(slots).some(function (k) { return slots[k] > 0 && (used[k] || 0) >= slots[k]; });
+    if (host.draining || anyFull) return 'state-warn';
+    if ((host.running || []).length > 0) return 'state-run';
+    return 'state-idle';
+  }
+
+  function hostSummaryLine(host) {
+    const sys = host.system || {};
+    const bits = [];
+    if ((host.locks || []).length) bits.push('锁 ' + host.locks.join(','));
+    if (sys.disk_free_gb != null) bits.push('盘余 ' + sys.disk_free_gb + 'G');
+    if (sys.mem_free_gb != null && sys.mem_total_gb) bits.push('内存 ' + sys.mem_free_gb + '/' + sys.mem_total_gb + 'G');
+    if (sys.load1 != null && sys.load1 !== '') bits.push('load ' + sys.load1);
+    if (!bits.length) bits.push('心跳 ' + fmtAgo(host.last_seen));
+    return bits.slice(0, 2).join(' · ');
+  }
+
+  function hostTelemetryHtml(host, group) {
+    const sys = host.system || {};
+    const rows = [];
+    const add = function (k, v, wide) {
+      if (v == null || v === '') return;
+      rows.push('<div class="kv' + (wide ? ' wide' : '') + '"><span class="kv-k">' + esc(k) +
+        '</span><span class="kv-v">' + esc(v) + '</span></div>');
+    };
+    add('OS', host.os || '–');
+    add('版本', host.version ? 'v' + host.version : '–');
+    add('心跳', fmtAgo(host.last_seen));
+    if (group) add('分组', group);
+    if (host.worker) add('Worker', host.worker);
+    if (sys.disk_free_gb != null) {
+      const runs = sys.disk_runs_gb != null
+        ? ' / runs ' + (sys.disk_runs_partial ? '≥' : '') + sys.disk_runs_gb + 'G'
+        : '';
+      add('磁盘', '余 ' + sys.disk_free_gb + 'G' + runs);
+    }
+    if (sys.mem_free_gb != null) add('内存', sys.mem_free_gb + ' / ' + (sys.mem_total_gb || '?') + 'G');
+    if (sys.load1 != null && sys.load1 !== '') add('Load', String(sys.load1));
+    if ((host.locks || []).length) add('锁', host.locks.join(', '), true);
+    if ((host.labels || []).length) add('标签', host.labels.join(', '), true);
+    if (host.note) add('备注', host.note, true);
+    if (!rows.length) add('状态', host.online ? '在线' : '离线');
+    return rows.join('');
+  }
+
+  function hostTagsHtml(host, group) {
+    const tags = [];
+    if (group) tags.push('<span class="tag">' + esc(group) + '</span>');
+    if (host.on_demand) tags.push('<span class="tag">按需</span>');
+    if (!host.online) tags.push('<span class="tag tag-bad">离线</span>');
+    else if (host.disk_low) tags.push('<span class="tag tag-bad">盘紧</span>');
+    else if (host.draining) tags.push('<span class="tag tag-warn">排空</span>');
+    if (host.queue) tags.push('<span class="tag tag-warn">排 ' + esc(host.queue) + '</span>');
+    if ((host.locks || []).length) tags.push('<span class="tag tag-run">锁 ' + esc(host.locks.length) + '</span>');
+    return tags.join('');
+  }
+
+  function hostSlotRowsHtml(host, maxRows) {
+    const slotNames = Object.keys(host.slots || {});
+    if (!slotNames.length) return '<div class="kv-k">无槽位</div>';
+    const shown = maxRows ? slotNames.slice(0, maxRows) : slotNames;
+    return shown.map(function (sName) {
+      const lim = host.slots[sName];
+      const used = (host.used || {})[sName] || 0;
+      const rowCls = lim > 0 && used >= lim ? ' is-full' : (used > 0 ? ' is-active' : '');
+      return '<div class="slot-row' + rowCls + '">' +
+        '<span class="slot-name" title="' + esc(sName) + '">' + esc(sName) + '</span>' +
+        '<span class="slot-cells">' + slotCellsHtml(used, lim) + '</span>' +
+        '<span class="slot-frac num">' + esc(used) + '/' + esc(lim) + '</span>' +
+        '</div>';
+    }).join('');
+  }
+
+  function hostRunItemHtml(j) {
+    const dur = j.started ? fmtDur(Date.now() / 1000 - j.started) : '–';
+    return '<button type="button" class="host-run-btn" data-open-job="' + esc(j.id) + '" title="' +
+      esc(j.id + (j.label ? ' · ' + j.label : '')) + '">' +
+      '<span class="host-run-id">' + esc(compactId(j.id)) + '</span>' +
+      '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
+      '<span class="host-run-lbl">' + esc(j.label || '') + '</span>' +
+      '<span class="host-run-dur num" data-live-start="' + esc(j.started || '') + '">' + esc(dur) + '</span>' +
+      '</button>';
+  }
+
+  function buildHostBay(name) {
+    const el = document.createElement('article');
+    el.className = 'host-bay';
+    el.dataset.host = name;
+    el.innerHTML =
+      '<div class="host-main">' +
+        '<div class="host-head">' +
+          '<i class="host-led" aria-hidden="true"></i>' +
+          '<span class="host-name"></span>' +
+          '<span class="host-tags"></span>' +
+        '</div>' +
+        '<div class="slot-rows"></div>' +
+        '<div class="host-runs"></div>' +
+      '</div>' +
+      '<button type="button" class="host-foot-btn" data-open-host="' + esc(name) + '">' +
+        '<span class="host-foot-sum"></span>' +
+        '<span class="host-foot-more"><span class="host-foot-lbl">详情</span><span class="fold-caret" aria-hidden="true"></span></span>' +
+      '</button>';
+    return el;
+  }
+
+  function renderHostModal(hostName) {
+    const dlg = $('host-modal');
+    if (!dlg || !hostName || !app.lastState) return;
+    const hosts = app.lastState.hosts || [];
+    const host = hosts.find(function (h) { return h.name === hostName; });
+    if (!host) {
+      closeHostModal();
+      return;
+    }
+    const groups = app.lastState.groups || {};
+    let group = '';
+    Object.keys(groups).forEach(function (g) {
+      if ((groups[g] || []).indexOf(host.name) >= 0) group = g;
+    });
+
+    const stCls = hostStateClass(host);
+    const led = $('hm-led');
+    led.className = 'host-led ' + (
+      stCls === 'state-run' ? 'modal-led-run' :
+      stCls === 'state-warn' ? 'modal-led-warn' :
+      (stCls === 'state-bad' || stCls === 'state-offline') ? 'modal-led-bad' : 'modal-led-ok'
+    );
+    setText($('hm-title'), host.name);
+    $('hm-tags').innerHTML = hostTagsHtml(host, group);
+
+    const runs = host.running || [];
+    const queuedForHost = (app.lastState.queued || []).filter(function (j) {
+      return j.host === host.name || (j.targets || []).indexOf(host.name) >= 0;
+    });
+    const sys = host.system || {};
+
+    const secs = [];
+    if (host.disk_low && sys.disk_reason) {
+      secs.push('<div class="banner banner-alert" style="margin-top:0"><span class="tag tag-bad">盘紧</span>' +
+        '<span class="alert-item">' + esc(sys.disk_reason) + '</span></div>');
+    }
+
+    secs.push(
+      '<section class="modal-sec">' +
+        '<div class="modal-sec-head"><span>槽位</span><span class="mono">' +
+          esc(Object.keys(host.slots || {}).length) + ' 组</span></div>' +
+        '<div class="slot-rows" style="margin-top:0">' + hostSlotRowsHtml(host, 0) + '</div>' +
+      '</section>'
+    );
+
+    secs.push(
+      '<section class="modal-sec">' +
+        '<div class="modal-sec-head"><span>运行中</span><span class="mono">' + esc(runs.length) + '</span></div>' +
+        (runs.length
+          ? '<div class="modal-runs">' + runs.map(hostRunItemHtml).join('') + '</div>'
+          : '<div class="kv-k">无运行中任务</div>') +
+      '</section>'
+    );
+
+    if (queuedForHost.length) {
+      secs.push(
+        '<section class="modal-sec">' +
+          '<div class="modal-sec-head"><span>排队中</span><span class="mono">' + esc(queuedForHost.length) + '</span></div>' +
+          '<div class="modal-runs">' + queuedForHost.map(function (j) {
+            return '<button type="button" class="host-run-btn" style="border-left-color:var(--warn)" data-open-job="' +
+              esc(j.id) + '" title="' + esc(j.id) + '">' +
+              '<span class="host-run-id" style="color:var(--warn)">' + esc(compactId(j.id)) + '</span>' +
+              '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
+              '<span class="host-run-lbl">' + esc(j.label || '') + '</span>' +
+              '<span class="host-run-dur num">' + esc(fmtDur(j.queued_seconds)) + '</span>' +
+              '</button>';
+          }).join('') + '</div>' +
+        '</section>'
+      );
+    }
+
+    secs.push(
+      '<section class="modal-sec">' +
+        '<div class="modal-sec-head"><span>系统遥测</span><span class="mono">' +
+          esc(host.online ? '在线' : '离线') + '</span></div>' +
+        '<div class="modal-kv-grid">' + hostTelemetryHtml(host, group) + '</div>' +
+      '</section>'
+    );
+
+    const body = $('hm-body');
+    const html = secs.join('');
+    if (body.dataset.sig !== html) {
+      body.innerHTML = html;
+      body.dataset.sig = html;
+    }
+  }
+
+  function openHostModal(hostName) {
+    const dlg = $('host-modal');
+    if (!dlg || !hostName) return;
+    app.openHostModal = hostName;
+    renderHostModal(hostName);
+    if (!dlg.open) {
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+      else dlg.setAttribute('open', '');
+    }
+  }
+
+  function closeHostModal() {
+    const dlg = $('host-modal');
+    app.openHostModal = null;
+    if (dlg && dlg.open) {
+      if (typeof dlg.close === 'function') dlg.close();
+      else dlg.removeAttribute('open');
+    }
+  }
+
+  function patchHosts(hosts, groups) {
+    const box = $('hosts');
+    if (!box) return;
+    const membership = {};
+    Object.keys(groups || {}).forEach(function (g) {
+      (groups[g] || []).forEach(function (m) { membership[m] = g; });
+    });
+    const online = hosts.filter(function (h) { return h.online; }).length;
+    setText($('hosts-meta'), online + '/' + hosts.length + ' 在线');
+
+    if (!hosts.length) {
+      box.classList.add('is-empty');
+      box.innerHTML = '<div class="empty-line">暂无主机</div>';
+      return;
+    }
+    box.classList.remove('is-empty');
+    if (box.querySelector('.empty-line, .skel-line')) box.innerHTML = '';
+
+    const existing = new Map();
+    Array.from(box.children).forEach(function (el) {
+      if (el.dataset.host) existing.set(el.dataset.host, el);
+    });
+
+    hosts.forEach(function (host) {
+      let card = existing.get(host.name);
+      if (!card) {
+        card = buildHostBay(host.name);
+        box.appendChild(card);
+      } else {
+        existing.delete(host.name);
+      }
+
+      const stCls = hostStateClass(host);
+      card.className = 'host-bay ' + stCls;
+      setText(card.querySelector('.host-name'), host.name);
+
+      const tagsSig = hostTagsHtml(host, membership[host.name]);
+      const tagsEl = card.querySelector('.host-tags');
+      if (tagsEl.dataset.sig !== tagsSig) {
+        tagsEl.innerHTML = tagsSig;
+        tagsEl.dataset.sig = tagsSig;
+      }
+
+      const slotNames = Object.keys(host.slots || {});
+      const extraSlots = Math.max(0, slotNames.length - 2);
+      const slotHtml = hostSlotRowsHtml(host, 2);
+      const slotEl = card.querySelector('.slot-rows');
+      if (slotEl.dataset.sig !== slotHtml) {
+        slotEl.innerHTML = slotHtml;
+        slotEl.dataset.sig = slotHtml;
+      }
+
+      const runs = host.running || [];
+      let runsHtml;
+      if (runs.length) {
+        const extraRuns = runs.length - 1;
+        runsHtml = hostRunItemHtml(runs[0]) +
+          (extraRuns > 0
+            ? '<button type="button" class="host-run-more" data-open-host="' + esc(host.name) +
+              '" title="查看全部 ' + esc(runs.length) + ' 个运行中任务">+' + esc(extraRuns) + '</button>'
+            : '');
+      } else {
+        runsHtml = '<div class="host-idle-line">' + (host.online ? '空闲' : '离线') + '</div>';
+      }
+      const runsEl = card.querySelector('.host-runs');
+      if (runsEl.dataset.sig !== runsHtml) {
+        runsEl.innerHTML = runsHtml;
+        runsEl.dataset.sig = runsHtml;
+      }
+
+      setText(card.querySelector('.host-foot-sum'), hostSummaryLine(host));
+      const moreLbl = extraSlots > 0
+        ? '+' + extraSlots + ' 槽位'
+        : (runs.length > 1 ? '全部 ' + runs.length : '详情');
+      setText(card.querySelector('.host-foot-lbl'), moreLbl);
+    });
+
+    existing.forEach(function (el) { el.remove(); });
+    if (app.openHostModal) renderHostModal(app.openHostModal);
+  }
+
+  /* ----------------------------------------------------------- slot matrix */
+  function patchSlotMatrix(hosts) {
+    const box = $('slot-matrix');
+    if (!box) return;
+    const totals = {};
+    let onlineHosts = 0, locks = 0;
+    (hosts || []).forEach(function (h) {
+      if (h.online) onlineHosts++;
+      locks += (h.locks || []).length;
+      if (!h.online) return;
+      Object.keys(h.slots || {}).forEach(function (name) {
+        if (!totals[name]) totals[name] = { used: 0, limit: 0 };
+        totals[name].limit += Number(h.slots[name]) || 0;
+        totals[name].used += Number((h.used || {})[name]) || 0;
+      });
+    });
+    const names = Object.keys(totals).sort();
+    if (!names.length) {
+      box.innerHTML = '<div class="feed-empty" style="padding:2px 0">无在线槽位</div>';
+      return;
+    }
+    const rows = names.map(function (name) {
+      const t = totals[name];
+      const full = t.limit > 0 && t.used >= t.limit;
+      const count = Math.min(t.limit, 24);
+      const lit = t.limit <= 24 ? Math.min(t.used, t.limit) : Math.round(t.used / t.limit * 24);
+      let cells = '';
+      for (let i = 0; i < count; i++) {
+        cells += '<i class="cell' + (i < lit ? (full ? ' full' : ' on') : '') + '"></i>';
+      }
+      return '<div class="matrix-row">' +
+        '<div class="matrix-row-head"><span class="slot-name">' + esc(name) + '</span>' +
+        '<span class="num" style="color:' + (full ? 'var(--warn)' : (t.used ? 'var(--run)' : 'var(--ink-3)')) + '">' +
+        esc(t.used) + '/' + esc(t.limit) + '</span></div>' +
+        '<div class="matrix-cells">' + cells + '</div>' +
+        '</div>';
+    }).join('');
+    box.innerHTML = rows +
+      '<div class="matrix-foot"><span>在线 ' + esc(onlineHosts) + '/' + esc((hosts || []).length) + '</span>' +
+      '<span>活跃锁 ' + esc(locks) + '</span></div>';
+  }
+
+  /* ---------------------------------------------------------- queue & jobs */
+  function queueRowCells(job) {
+    const open = app.openJobId === job.id;
+    const q = job.queue || {};
+    const ahead = job.ahead == null ? '–' : '前 ' + job.ahead;
+    return '<td class="c-id"><button type="button" class="id-btn" aria-expanded="' + (open ? 'true' : 'false') +
+      '" title="' + esc(job.id) + '"><i class="id-caret" aria-hidden="true"></i>' + esc(compactId(job.id)) + '</button>' +
+      '<div class="mob-st">' + statusBadge('queued') + '</div></td>' +
+      '<td class="c-proj">' + esc(job.project) + '</td>' +
+      '<td class="c-host">' + esc(job.host) + ' · ' + esc(job.slot) + '</td>' +
+      '<td class="c-wait num">' + esc(fmtDur(job.queued_seconds)) + ' · ' + esc(ahead) + '</td>' +
+      '<td class="c-est num">' + esc(fmtEst(q.wait_seconds)) + '</td>' +
+      '<td class="c-est num">' + esc(fmtEst(q.runtime_seconds)) + '</td>' +
+      '<td class="c-lbl">' + esc(job.label || '–') + '</td>';
+  }
+
+  function jobRowCells(job) {
+    const open = app.openJobId === job.id;
+    const dur = job.started ? ((job.finished || Date.now() / 1000) - job.started) : null;
+    const liveAttr = (job.status === 'running' && job.started) ? ' data-live-start="' + esc(job.started) + '"' : '';
+    const dirtyTag = job.dirty ? ' <span class="tag tag-warn">dirty</span>' : '';
+    return '<td class="c-id"><button type="button" class="id-btn" aria-expanded="' + (open ? 'true' : 'false') +
+      '" title="' + esc(job.id) + '"><i class="id-caret" aria-hidden="true"></i>' + esc(compactId(job.id)) + '</button>' +
+      '<div class="mob-st">' + statusBadge(job.status, job.exit_code) + '</div></td>' +
+      '<td class="c-status">' + statusBadge(job.status, job.exit_code) + '</td>' +
+      '<td class="c-proj">' + esc(job.project) + dirtyTag + '</td>' +
+      '<td class="c-host">' + esc(job.host) + ' · ' + esc(job.slot) + '</td>' +
+      '<td class="c-lbl">' + esc(job.label || '–') + '</td>' +
+      '<td class="c-dur num"' + liveAttr + '>' + esc(fmtDur(dur)) + '</td>';
+  }
+
+  function mountTable(box, heads) {
+    let table = box.querySelector('table.tbl');
+    if (table) return table.querySelector('tbody');
+    box.innerHTML = '<div class="tbl-wrap"><table class="tbl"><thead><tr>' +
+      heads.map(function (h) { return '<th class="' + h[1] + '">' + esc(h[0]) + '</th>'; }).join('') +
+      '</tr></thead><tbody></tbody></table></div>';
+    return box.querySelector('tbody');
+  }
+
+  function mkTr(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = '<tr>' + html + '</tr>';
+    return tpl.content.firstElementChild;
+  }
+
+  function patchTableRows(tbody, list, sigFn, cellsFn, colSpan) {
+    const existing = new Map();
+    let drawerTr = null;
+    Array.from(tbody.children).forEach(function (tr) {
+      if (tr.classList.contains('drawer-row')) {
+        drawerTr = tr;
+      } else if (tr.dataset.key) {
+        existing.set(tr.dataset.key, tr);
+      }
+    });
+
+    const wantedIds = new Set(list.map(function (j) { return j.id; }));
+    const drawerBelongsHere = app.openJobId && wantedIds.has(app.openJobId);
+    if (drawerTr && (!drawerBelongsHere || drawerTr.dataset.forJob !== app.openJobId)) {
+      drawerTr.remove();
+      drawerTr = null;
+    }
+
+    let cursor = tbody.firstElementChild;
+    list.forEach(function (job) {
+      const sig = sigFn(job) + '|' + (app.openJobId === job.id ? '1' : '0');
+      let tr = existing.get(job.id);
+      if (tr) {
+        if (tr !== cursor) tbody.insertBefore(tr, cursor);
+        cursor = tr.nextElementSibling;
+        existing.delete(job.id);
+        if (tr.dataset.sig !== sig) {
+          const prevSt = tr.dataset.status;
+          tr.replaceChildren.apply(tr, Array.from(mkTr(cellsFn(job)).childNodes));
+          tr.dataset.sig = sig;
+          tr.dataset.status = job.status || '';
+          tr.classList.toggle('is-open', app.openJobId === job.id);
+          if (prevSt && prevSt !== job.status && !REDUCED.matches) {
+            tr.classList.remove('row-flash');
+            void tr.offsetWidth;
+            tr.classList.add('row-flash');
+          }
+        }
+      } else {
+        tr = mkTr(cellsFn(job));
+        tr.className = 'job-row' + (app.openJobId === job.id ? ' is-open' : '');
+        tr.dataset.key = job.id;
+        tr.dataset.sig = sig;
+        tr.dataset.status = job.status || '';
+        if (cursor) tbody.insertBefore(tr, cursor); else tbody.appendChild(tr);
+        cursor = tr.nextElementSibling;
+      }
+
+      if (drawerBelongsHere && job.id === app.openJobId) {
+        if (!drawerTr) {
+          drawerTr = document.createElement('tr');
+          drawerTr.className = 'drawer-row';
+          drawerTr.dataset.forJob = job.id;
+          const td = document.createElement('td');
+          td.colSpan = colSpan;
+          td.appendChild(ensureDrawerElement(job));
+          drawerTr.appendChild(td);
+        }
+        if (tr.nextElementSibling !== drawerTr) {
+          tbody.insertBefore(drawerTr, tr.nextElementSibling);
+        }
+        cursor = drawerTr.nextElementSibling;
+      }
+    });
+
+    existing.forEach(function (tr) { tr.remove(); });
+  }
+
+  const QUEUE_HEADS = [
+    ['任务号', 'c-id'], ['项目', 'c-proj'], ['主机 / 槽位', 'c-host'],
+    ['已等 / 排位', 'c-wait'], ['预计等待', 'c-est'], ['预计耗时', 'c-est'], ['标签', 'c-lbl'],
+  ];
+  const JOBS_HEADS = [
+    ['任务号', 'c-id'], ['状态', 'c-status'], ['项目', 'c-proj'],
+    ['主机 / 槽位', 'c-host'], ['标签', 'c-lbl'], ['耗时', 'c-dur'],
+  ];
+
+  function queueSig(j) {
+    const q = j.queue || {};
+    return [j.id, j.project, j.host, j.slot, j.queued_seconds, j.ahead,
+      q.wait_seconds, q.runtime_seconds, j.label].join('|');
+  }
+
+  function jobSig(j) {
+    return [j.id, j.status, j.exit_code, j.project, j.dirty ? 1 : 0,
+      j.host, j.slot, j.label, j.started, j.finished].join('|');
+  }
+
+  function filterJobs(jobs) {
+    const q = app.filterQuery.trim().toLowerCase();
+    return (jobs || []).filter(function (j) {
+      if (j.status === 'queued') return false;
+      if (app.filterStatus === 'running' && j.status !== 'running') return false;
+      if (app.filterStatus === 'failed' && !isFailure(j.status) && j.status !== 'cancelled') return false;
+      if (app.filterStatus === 'succeeded' && j.status !== 'succeeded') return false;
+      if (!q) return true;
+      const hay = [j.id, j.project, j.host, j.slot, j.label, j.submitter, j.agent].join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+
+  function patchQueue(queued) {
+    const box = $('queue');
+    setText($('queue-meta'), String(queued.length));
+    if (!queued.length) {
+      box.innerHTML = '<div class="empty-line">排队 · 0</div>';
+      return;
+    }
+    const tbody = mountTable(box, QUEUE_HEADS);
+    patchTableRows(tbody, queued, queueSig, queueRowCells, QUEUE_HEADS.length);
+  }
+
+  function patchJobs(jobs) {
+    const box = $('jobs');
+    const nonQueued = (jobs || []).filter(function (j) { return j.status !== 'queued'; });
+    const filtered = filterJobs(nonQueued);
+    setText($('jobs-meta'), filtered.length === nonQueued.length
+      ? String(nonQueued.length)
+      : filtered.length + ' / ' + nonQueued.length);
+    setText($('foot-count'), '显示 ' + filtered.length + '/' + nonQueued.length + ' 条');
+
+    if (!nonQueued.length) {
+      box.innerHTML = '<div class="empty-line">暂无任务</div>';
+      return;
+    }
+    if (!filtered.length) {
+      box.innerHTML = '<div class="empty-line">无匹配任务</div>';
+      return;
+    }
+    const tbody = mountTable(box, JOBS_HEADS);
+    patchTableRows(tbody, filtered, jobSig, jobRowCells, JOBS_HEADS.length);
+  }
+
+  /* --------------------------------------------------- inline job drawer */
+  let drawerNode = null;
+
+  function ensureDrawerElement(seedJob) {
+    if (drawerNode && drawerNode.dataset.jobId === app.openJobId) {
+      return drawerNode;
+    }
+    const el = document.createElement('div');
+    el.className = 'job-drawer';
+    el.dataset.jobId = app.openJobId || '';
+    el.dataset.status = (seedJob && seedJob.status) || '';
+    el.innerHTML =
+      '<div class="drawer-head">' +
+        '<div class="drawer-id-group">' +
+          '<span class="drawer-id" data-role="id"></span>' +
+          '<button type="button" class="btn btn-xs" data-act="copy">复制</button>' +
+          '<span data-role="badge"></span>' +
+          '<div class="steps" data-role="steps"></div>' +
+        '</div>' +
+        '<div class="drawer-actions" data-role="actions"></div>' +
+      '</div>' +
+      '<div class="drawer-folds">' +
+        '<details class="fold" data-fold="log" open>' +
+          '<summary><span class="fold-caret" aria-hidden="true"></span><span>日志</span>' +
+            '<span class="fold-sum-meta" data-role="log-meta">0 B</span></summary>' +
+          '<div class="fold-body is-term">' +
+            '<div class="term-head">' +
+              '<span data-role="term-title">tail</span>' +
+              '<button type="button" class="btn btn-xs" data-act="log-bottom">滚底</button>' +
+            '</div>' +
+            '<pre class="log" data-role="log"></pre>' +
+          '</div>' +
+        '</details>' +
+        '<details class="fold" data-fold="meta">' +
+          '<summary><span class="fold-caret" aria-hidden="true"></span><span>参数与命令</span>' +
+            '<span class="fold-sum-meta" data-role="meta-sum"></span></summary>' +
+          '<div class="fold-body"><div class="meta-grid" data-role="meta"></div></div>' +
+        '</details>' +
+        '<details class="fold" data-fold="chart">' +
+          '<summary><span class="fold-caret" aria-hidden="true"></span><span>资源采样</span>' +
+            '<span class="fold-sum-meta" data-role="chart-sum">0</span></summary>' +
+          '<div class="fold-body">' +
+            '<div class="chart-wrap"><svg class="chart-svg" data-role="chart" viewBox="0 0 600 164" role="img" aria-label="资源采样曲线"></svg></div>' +
+            '<div class="chart-legend" data-role="legend"></div>' +
+          '</div>' +
+        '</details>' +
+        '<details class="fold" data-fold="extra">' +
+          '<summary><span class="fold-caret" aria-hidden="true"></span><span>产物与通知</span>' +
+            '<span class="fold-sum-meta" data-role="extra-sum">无</span></summary>' +
+          '<div class="fold-body">' +
+            '<div class="sub-sec-title">产物</div>' +
+            '<div class="sub-list" data-role="artifacts"></div>' +
+            '<div class="sub-sec-title">通知</div>' +
+            '<div class="sub-list" data-role="webhooks"></div>' +
+          '</div>' +
+        '</details>' +
+      '</div>';
+
+    el.addEventListener('click', onDrawerClick);
+    const chartFold = el.querySelector('details[data-fold="chart"]');
+    if (chartFold) {
+      chartFold.addEventListener('toggle', function () {
+        if (chartFold.open) renderChart(el);
+      });
+    }
+    drawerNode = el;
+    if (seedJob) patchDrawerContent(el, seedJob);
+    return el;
+  }
+
+  function renderStepsHtml(job) {
+    const labels = ['提交', '排队', '运行', '结束'];
+    let done = 0, active = -1, bad = -1;
+    if (job.status === 'queued') { done = 1; active = 1; }
+    else if (job.status === 'running') { done = 2; active = 2; }
+    else if (job.status === 'succeeded') { done = 4; }
+    else if (isFailure(job.status) || job.status === 'cancelled') {
+      if (job.started) { done = 3; bad = 3; } else { done = 1; bad = 1; }
+    } else { done = 1; active = 1; }
+    return labels.map(function (lbl, i) {
+      let cls = 'step-item';
+      if (i === bad) cls += ' bad';
+      else if (i < done) cls += ' done';
+      if (i === active) cls += ' active';
+      return '<span class="' + cls + '"><i class="step-dot" aria-hidden="true"></i>' + esc(lbl) + '</span>' +
+        (i < labels.length - 1 ? '<i class="step-sep" aria-hidden="true"></i>' : '');
+    }).join('');
+  }
+
+  function kvHtml(k, vHtml, wide) {
+    return '<div class="kv' + (wide ? ' wide' : '') + '"><span class="kv-k">' + esc(k) +
+      '</span><span class="kv-v">' + vHtml + '</span></div>';
+  }
+
+  function renderDrawerActions(el, job) {
+    const box = el.querySelector('[data-role="actions"]');
+    if (!box) return;
+    const parts = [];
+    if (detail.cancelMsg) {
+      parts.push('<span class="inline-msg">' + esc(detail.cancelMsg) + '</span>');
+    }
+    if (!isTerminal(job.status)) {
+      parts.push('<button type="button" class="btn btn-xs" data-act="follow" aria-pressed="' +
+        (detail.follow ? 'true' : 'false') + '">自动刷新：' + (detail.follow ? '开' : '关') + '</button>');
+      if (!job.cancel_requested) {
+        if (detail.cancelStage === 'confirm') {
+          parts.push('<span class="cancel-confirm">' +
+            '<button type="button" class="btn btn-xs btn-danger-solid" data-act="cancel-confirm">确认取消</button>' +
+            '<button type="button" class="btn btn-xs" data-act="cancel-back">返回</button>' +
+            '</span>');
+        } else if (detail.cancelStage === 'busy') {
+          parts.push('<button type="button" class="btn btn-xs btn-danger" disabled>取消中…</button>');
+        } else {
+          parts.push('<button type="button" class="btn btn-xs btn-danger" data-act="cancel-ask">取消任务</button>');
+        }
+      } else {
+        parts.push('<span class="tag tag-warn">取消中</span>');
+      }
+    }
+    parts.push('<button type="button" class="btn btn-xs" data-act="close">收起</button>');
+    const html = parts.join('');
+    if (box.dataset.sig !== html) {
+      box.innerHTML = html;
+      box.dataset.sig = html;
+    }
+  }
+
+  function renderWebhooks(box, deliveries) {
+    if (!box) return;
+    if (!deliveries || !deliveries.length) {
+      box.innerHTML = '<div class="kv-k">无通知</div>';
+      return;
+    }
+    const chipCls = { delivered: 'tag-ok', failed: 'tag-bad', pending: 'tag-run' };
+    box.innerHTML = deliveries.map(function (d) {
+      const evs = (d.events || []).map(function (e) {
+        const meta = '尝试 ' + (e.attempts || 0) +
+          (e.last_status ? ' · HTTP ' + e.last_status : '') +
+          (e.last_error ? ' · ' + e.last_error : '');
+        return '<span class="tag ' + (chipCls[e.status] || '') + '">' + esc(e.event) + ' · ' +
+          esc(e.status) + '</span> ' + esc(meta);
+      }).join('<br>');
+      return '<div class="sub-row"><div class="sub-main">' +
+        '<span class="sub-name" title="' + esc(d.url) + '">' + esc(d.url) + '</span>' +
+        '<span class="sub-meta">' + (evs || '–') + '</span></div></div>';
+    }).join('');
+  }
+
+  function renderArtifacts(box, list, jobId) {
+    if (!box) return;
+    if (!list || !list.length) {
+      box.innerHTML = '<div class="kv-k">无产物</div>';
+      return;
+    }
+    box.innerHTML = list.map(function (a) {
+      const st = detail.dlMsg[a.name] || '';
+      return '<div class="sub-row">' +
+        '<div class="sub-main">' +
+          '<span class="sub-name" title="' + esc(a.name) + '">' + esc(a.name) + '</span>' +
+          '<span class="sub-meta">' + esc(fmtBytes(a.size)) + ' · ' + esc((a.sha256 || '').slice(0, 12)) + '</span>' +
+        '</div>' +
+        (st ? '<span class="inline-msg">' + esc(st) + '</span>' : '') +
+        '<button type="button" class="btn btn-xs" data-act="dl" data-job="' + esc(jobId) +
+        '" data-name="' + esc(a.name) + '">下载</button></div>';
+    }).join('');
+  }
+
+  function patchDrawerContent(el, job) {
+    if (!el || !job) return;
+    el.dataset.status = job.status || '';
+    setText(el.querySelector('[data-role="id"]'), job.id);
+    const copyBtn = el.querySelector('[data-act="copy"]');
+    if (copyBtn) setText(copyBtn, detail.copyDone ? '已复制' : '复制');
+
+    const badgeEl = el.querySelector('[data-role="badge"]');
+    const badgeHtml = statusBadge(job.status, job.exit_code);
+    if (badgeEl.dataset.sig !== badgeHtml) {
+      badgeEl.innerHTML = badgeHtml;
+      badgeEl.dataset.sig = badgeHtml;
+    }
+    const stepsEl = el.querySelector('[data-role="steps"]');
+    const stepsHtml = renderStepsHtml(job);
+    if (stepsEl.dataset.sig !== stepsHtml) {
+      stepsEl.innerHTML = stepsHtml;
+      stepsEl.dataset.sig = stepsHtml;
+    }
+    renderDrawerActions(el, job);
+    setText(el.querySelector('[data-role="term-title"]'),
+      job.id + (job.status === 'running' && detail.follow ? ' · tail -f' : ' · tail'));
+
+    const dur = job.started ? ((job.finished || Date.now() / 1000) - job.started) : null;
+    const sumBits = [];
+    if (job.sha) sumBits.push(job.sha.slice(0, 9));
+    if (job.dirty) sumBits.push('dirty');
+    if (job.cpu_total_sec) sumBits.push((job.cpu_total_sec || 0).toFixed(1) + 's CPU');
+    if (job.mem_peak) sumBits.push(fmtBytes(job.mem_peak));
+    setText(el.querySelector('[data-role="meta-sum"]'), sumBits.join(' · ') || '–');
+
+    const rows = [];
+    rows.push(kvHtml('项目', esc(job.project || '–')));
+    rows.push(kvHtml('主机 / 槽位', esc(job.host || '–') + ' / ' + esc(job.slot || '–')));
+    rows.push(kvHtml('提交人', esc(job.submitter || '–') +
+      (job.agent ? ' <span class="tag">' + esc(job.agent) + '</span>' : '')));
+    rows.push(kvHtml('标签', esc(job.label || '–')));
+    rows.push(kvHtml('锁', esc(((job.locks_display || job.locks || []).join(', ')) || '–')));
+    rows.push(kvHtml('SHA', esc(job.sha || '–') +
+      (job.dirty ? ' <span class="tag tag-warn">dirty</span>' : ''), true));
+
+    let baseText = '–';
+    if (job.base_ref || job.base_ref_sha) {
+      baseText = esc(job.base_ref || '(no ref)') + ' = ' + esc((job.base_ref_sha || '–').slice(0, 12)) +
+        (job.base_sha && job.dirty ? ' <span class="tag">baseline ' +
+          esc((job.base_sha || '–').slice(0, 12)) + '</span>' : '');
+    }
+    rows.push(kvHtml('基线', baseText, true));
+    if (job.status === 'queued') {
+      rows.push(kvHtml('排位', esc(fmtDur(job.queued_seconds)) + ' · 前 ' +
+        (job.ahead == null ? '–' : job.ahead)));
+      rows.push(kvHtml('预计等待', esc(fmtEst((job.queue || {}).wait_seconds))));
+      rows.push(kvHtml('预计耗时', esc(fmtEst((job.queue || {}).runtime_seconds))));
+    }
+    if (job.hold_seconds) rows.push(kvHtml('租约', esc(fmtDur(job.hold_seconds))));
+    rows.push(kvHtml('创建', esc(fmtTime(job.created))));
+    rows.push(kvHtml('开始', esc(fmtTime(job.started))));
+    rows.push(kvHtml('耗时', esc(fmtDur(dur))));
+    rows.push(kvHtml('超时', esc(fmtDur(job.timeout))));
+    if (job.exit_code != null) rows.push(kvHtml('退出码', esc(job.exit_code)));
+    rows.push(kvHtml('CPU', (job.cpu_total_sec || 0).toFixed(2) + 's / ' +
+      (job.cpu_peak_cores || 0).toFixed(2) + 'c'));
+    rows.push(kvHtml('内存峰值', esc(fmtBytes(job.mem_peak))));
+    rows.push(kvHtml('命令', '<div class="meta-cmd">' +
+      esc((job.cmd || []).join(' ') || '–') + '</div>', true));
+    if (job.requeue_note) rows.push(kvHtml('放回队列', esc(job.requeue_note), true));
+    if (job.error) rows.push(kvHtml('错误', '<span style="color:var(--bad)">' + esc(job.error) + '</span>', true));
+
+    const metaEl = el.querySelector('[data-role="meta"]');
+    const metaHtml = rows.join('');
+    if (metaEl.dataset.sig !== metaHtml) {
+      metaEl.innerHTML = metaHtml;
+      metaEl.dataset.sig = metaHtml;
+    }
+
+    const arts = job.artifacts || [];
+    const hooks = job.webhook_deliveries || [];
+    const extraBits = [];
+    if (arts.length) extraBits.push('产物 ' + arts.length);
+    if (hooks.length) extraBits.push('通知 ' + hooks.length);
+    setText(el.querySelector('[data-role="extra-sum"]'), extraBits.join(' · ') || '无');
+
+    const artEl = el.querySelector('[data-role="artifacts"]');
+    const artSig = JSON.stringify(arts) + JSON.stringify(detail.dlMsg);
+    if (artEl.dataset.sig !== artSig) {
+      renderArtifacts(artEl, arts, job.id);
+      artEl.dataset.sig = artSig;
+    }
+
+    const hookEl = el.querySelector('[data-role="webhooks"]');
+    const hookSig = JSON.stringify(hooks);
+    if (hookEl.dataset.sig !== hookSig) {
+      renderWebhooks(hookEl, hooks);
+      hookEl.dataset.sig = hookSig;
+    }
+  }
+
+  function renderChart(el) {
+    if (!el) return;
+    const svg = el.querySelector('[data-role="chart"]');
+    const legend = el.querySelector('[data-role="legend"]');
+    const sum = el.querySelector('[data-role="chart-sum"]');
+    const list = detail.samples || [];
+    setText(sum, list.length ? list.length + ' 采样' : '暂无');
+    if (!svg) return;
+    const W = Math.max(260, Math.round(svg.clientWidth || 600));
+    const H = 164;
+    const T = 12, B = 24, L = W < 440 ? 44 : 54, R = W < 440 ? 38 : 48;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+
+    if (list.length < 2) {
+      svg.innerHTML = '<text x="' + Math.round(W / 2) + '" y="' + Math.round(H / 2) +
+        '" text-anchor="middle" fill="var(--ink-3)" font-family="var(--mono)" font-size="11.5">暂无采样</text>';
+      setText(legend, '');
+      return;
+    }
+
+    const innerW = W - L - R, innerH = H - T - B;
+    const n = list.length;
+    const t0 = list[0].ts, t1 = list[n - 1].ts;
+    const span = Math.max(1, t1 - t0);
+    const memMax = Math.max.apply(null, list.map(function (s) {
+      return Math.max(s.mem_peak || 0, s.mem_current || 0);
+    }).concat([1]));
+    const cpuMax = Math.max.apply(null, list.map(function (s) {
+      return s.cpu_usec || 0;
+    }).concat([1]));
+
+    const xf = function (s) { return L + innerW * Math.min(1, Math.max(0, (s.ts - t0) / span)); };
+    const ym = function (v) { return T + innerH * (1 - (v || 0) / memMax); };
+    const yc = function (v) { return T + innerH * (1 - (v || 0) / cpuMax); };
+    const path = function (key, yf) {
+      return list.map(function (s, i) {
+        return (i ? 'L' : 'M') + xf(s).toFixed(1) + ',' + yf(s[key]).toFixed(1);
+      }).join(' ');
+    };
+
+    const memPath = path('mem_peak', ym);
+    const curPath = path('mem_current', ym);
+    const cpuPath = path('cpu_usec', yc);
+
+    let grid = '';
+    for (let i = 0; i <= 3; i++) {
+      const yy = (T + innerH * i / 3).toFixed(1);
+      grid += '<line x1="' + L + '" y1="' + yy + '" x2="' + (W - R) + '" y2="' + yy +
+        '" stroke="var(--line)" stroke-width="1" stroke-dasharray="' + (i === 3 ? 'none' : '2 3') + '"/>';
+      grid += '<text x="' + (L - 7) + '" y="' + (Number(yy) + 3.5) + '" text-anchor="end"' +
+        ' font-family="var(--mono)" font-size="9.5" fill="var(--ink-3)">' +
+        esc(fmtBytes(memMax * (1 - i / 3))) + '</text>';
+      grid += '<text x="' + (W - R + 7) + '" y="' + (Number(yy) + 3.5) + '" text-anchor="start"' +
+        ' font-family="var(--mono)" font-size="9.5" fill="var(--ink-3)">' +
+        esc((cpuMax * (1 - i / 3) / 1e6).toFixed(1)) + 's</text>';
+    }
+    const ticks = W < 440 ? 2 : 4;
+    for (let i = 0; i <= ticks; i++) {
+      const s = list[Math.round((n - 1) * i / Math.max(1, ticks))];
+      grid += '<text x="' + xf(s).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle"' +
+        ' font-family="var(--mono)" font-size="9.5" fill="var(--ink-3)">' +
+        esc(fmtDur(s.ts - t0)) + '</text>';
+    }
+
+    const last = list[n - 1];
+    const memArea = memPath + ' L' + xf(last).toFixed(1) + ',' + (T + innerH) +
+      ' L' + xf(list[0]).toFixed(1) + ',' + (T + innerH) + ' Z';
+    svg.innerHTML = grid +
+      '<path d="' + memArea + '" fill="var(--run)" fill-opacity="0.10" stroke="none"/>' +
+      '<path d="' + memPath + '" fill="none" stroke="var(--run)" stroke-width="1.8" stroke-linejoin="round"/>' +
+      '<path d="' + curPath + '" fill="none" stroke="var(--ok)" stroke-width="1.3" stroke-dasharray="4 3"/>' +
+      '<path d="' + cpuPath + '" fill="none" stroke="var(--warn)" stroke-width="1.5" stroke-linejoin="round"/>' +
+      '<circle cx="' + xf(last).toFixed(1) + '" cy="' + ym(last.mem_peak || 0).toFixed(1) + '" r="3" fill="var(--run)"/>' +
+      '<circle cx="' + xf(last).toFixed(1) + '" cy="' + yc(last.cpu_usec || 0).toFixed(1) + '" r="3" fill="var(--warn)"/>';
+
+    legend.innerHTML =
+      '<span class="lg-item"><i class="lg-sw" style="background:var(--run)"></i>峰值 ' + esc(fmtBytes(last.mem_peak)) + '</span>' +
+      '<span class="lg-item"><i class="lg-sw" style="background:var(--ok)"></i>当前 ' + esc(fmtBytes(last.mem_current)) + '</span>' +
+      '<span class="lg-item"><i class="lg-sw" style="background:var(--warn)"></i>CPU ' + esc((last.cpu_usec / 1e6).toFixed(1)) + 's</span>' +
+      '<span class="lg-item" style="color:var(--ink-3)">' + esc(fmtDur(span)) + '</span>';
+  }
+
+  function downloadArtifact(jobId, name) {
+    detail.dlMsg[name] = '下载中…';
+    if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+    api('/api/jobs/' + encodeURIComponent(jobId) + '/artifacts/' + encodeURIComponent(name))
+      .then(function (r) { return r.blob(); })
+      .then(function (blob) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = name.split('/').pop();
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+        delete detail.dlMsg[name];
+        if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+      })
+      .catch(function () {
+        detail.dlMsg[name] = '下载失败';
+        if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+      });
+  }
+
+  function onDrawerClick(event) {
+    const btn = event.target.closest ? event.target.closest('[data-act]') : null;
+    if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === 'close') {
+      closeJob();
+    } else if (act === 'copy') {
+      if (!app.openJobId) return;
+      const done = function () {
+        detail.copyDone = true;
+        if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+        clearTimeout(detail.copyTimer);
+        detail.copyTimer = setTimeout(function () {
+          detail.copyDone = false;
+          if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+        }, 1400);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(app.openJobId).then(done).catch(done);
+      } else { done(); }
+    } else if (act === 'follow') {
+      detail.follow = !detail.follow;
+      if (drawerNode && detail.job) patchDrawerContent(drawerNode, detail.job);
+      if (detail.follow) refreshDetail(true);
+    } else if (act === 'log-bottom') {
+      const pre = drawerNode && drawerNode.querySelector('[data-role="log"]');
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    } else if (act === 'cancel-ask') {
+      detail.cancelStage = 'confirm';
+      detail.cancelMsg = '';
+      if (drawerNode && detail.job) renderDrawerActions(drawerNode, detail.job);
+    } else if (act === 'cancel-back') {
+      detail.cancelStage = 'idle';
+      detail.cancelMsg = '';
+      if (drawerNode && detail.job) renderDrawerActions(drawerNode, detail.job);
+    } else if (act === 'cancel-confirm') {
+      if (!app.openJobId) return;
+      detail.cancelStage = 'busy';
+      detail.cancelMsg = '';
+      if (drawerNode && detail.job) renderDrawerActions(drawerNode, detail.job);
+      api('/api/jobs/' + encodeURIComponent(app.openJobId) + '/cancel', { method: 'POST' })
+        .then(function () {
+          detail.cancelStage = 'idle';
+          refreshDetail(true);
+          refreshState();
+        })
+        .catch(function (err) {
+          detail.cancelStage = 'idle';
+          detail.cancelMsg = '取消失败 (' + (err && err.message || 'error') + ')';
+          if (drawerNode && detail.job) renderDrawerActions(drawerNode, detail.job);
+        });
+    } else if (act === 'dl') {
+      downloadArtifact(btn.dataset.job, btn.dataset.name);
+    }
+  }
+
+  function loadLogs(jobId) {
+    return api('/api/jobs/' + encodeURIComponent(jobId) + '/logs?offset=' + detail.logOffset)
+      .then(function (r) {
+        const next = r.headers.get('X-Calltable-Next');
+        return r.text().then(function (text) {
+          if (jobId !== app.openJobId) return;
+          if (text) {
+            detail.logText += text;
+            if (detail.logText.length > 200000) detail.logText = detail.logText.slice(-200000);
+            const pre = drawerNode && drawerNode.querySelector('[data-role="log"]');
+            if (pre) {
+              const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 28;
+              pre.textContent = detail.logText;
+              if (atBottom) pre.scrollTop = pre.scrollHeight;
+            }
+          }
+          if (drawerNode) {
+            setText(drawerNode.querySelector('[data-role="log-meta"]'),
+              detail.logText.length ? fmtBytes(detail.logText.length) : '0 B');
+          }
+          if (next) detail.logOffset = parseInt(next, 10);
+        });
+      }).catch(function () {});
+  }
+
+  function refreshDetail(forceLog) {
+    const jobId = app.openJobId;
+    if (!jobId || detail.busy) return;
+    detail.busy = true;
+    api('/api/jobs/' + encodeURIComponent(jobId))
+      .then(function (r) { return r.json(); })
+      .then(function (job) {
+        if (jobId !== app.openJobId) return;
+        detail.missing = false;
+        detail.job = job;
+        const el = ensureDrawerElement(job);
+        patchDrawerContent(el, job);
+        mountPinnedIfNeeded(job);
+        if (forceLog || detail.follow || detail.logOffset === 0) loadLogs(job.id);
+        return api('/api/jobs/' + encodeURIComponent(job.id) + '/samples')
+          .then(function (r) { return r.json(); })
+          .then(function (payload) {
+            if (jobId !== app.openJobId) return;
+            detail.samples = (payload.samples || payload || []).filter(function (s) { return s && s.ts != null; });
+            if (drawerNode) renderChart(drawerNode);
+          });
+      })
+      .catch(function (err) {
+        const msg = String(err && err.message || '');
+        if (msg.indexOf('404') === 0 && jobId === app.openJobId) {
+          detail.missing = true;
+          renderMissingPinned(jobId);
+        }
+      })
+      .then(function () { detail.busy = false; });
+  }
+
+  function renderMissingPinned(jobId) {
+    const slot = $('pinned-slot');
+    if (!slot) return;
+    slot.hidden = false;
+    slot.innerHTML = '<div class="banner banner-alert is-warn" style="margin-top:0">' +
+      '<span class="alert-item">未找到任务 <code>' + esc(jobId) + '</code></span>' +
+      '<button type="button" class="btn btn-xs" style="margin-left:auto" id="pinned-close">关闭</button></div>';
+    const closeBtn = $('pinned-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeJob);
+  }
+
+  function mountPinnedIfNeeded(job) {
+    const slot = $('pinned-slot');
+    if (!slot) return;
+    if (!app.openJobId) {
+      slot.hidden = true;
+      slot.innerHTML = '';
+      return;
+    }
+    const inTable = !!document.querySelector('tr.drawer-row[data-for-job="' + CSS.escape(app.openJobId) + '"]');
+    if (inTable) {
+      slot.hidden = true;
+      return;
+    }
+    if (detail.missing) {
+      renderMissingPinned(app.openJobId);
+      return;
+    }
+    slot.hidden = false;
+    const card = slot.querySelector('.pinned-card');
+    const el = ensureDrawerElement(job || { id: app.openJobId, status: '' });
+    if (!card) {
+      slot.innerHTML = '<div class="pinned-card"></div>';
+      slot.firstElementChild.appendChild(el);
+    } else if (el.parentElement !== card) {
+      card.innerHTML = '';
+      card.appendChild(el);
+    }
+  }
+
+  function findKnownJob(jobId) {
+    if (!app.lastState) return null;
+    const lists = [app.lastState.queued || [], app.lastState.running || [], app.lastState.jobs || []];
+    for (let i = 0; i < lists.length; i++) {
+      for (let j = 0; j < lists[i].length; j++) {
+        if (lists[i][j].id === jobId) return lists[i][j];
+      }
+    }
+    return null;
+  }
+
+  function openJob(jobId, opts) {
+    opts = opts || {};
+    if (!jobId) return closeJob();
+    if (app.openJobId === jobId && opts.toggle) return closeJob();
+
+    if (app.openJobId !== jobId) {
+      app.openJobId = jobId;
+      detail.id = jobId;
+      detail.job = findKnownJob(jobId);
+      detail.missing = false;
+      detail.follow = true;
+      detail.logOffset = 0;
+      detail.logText = '';
+      detail.samples = [];
+      detail.cancelStage = 'idle';
+      detail.cancelMsg = '';
+      detail.dlMsg = {};
+      drawerNode = null;
+    }
+
+    if (!opts.fromHash) {
+      const targetHash = '#/job/' + encodeURIComponent(jobId);
+      if (location.hash !== targetHash) {
+        try { history.replaceState(null, '', targetHash); } catch (e) { location.hash = targetHash; }
+      }
+    }
+
+    if (app.lastState) {
+      patchQueue(app.lastState.queued || []);
+      patchJobs(app.lastState.jobs || []);
+    }
+    mountPinnedIfNeeded(detail.job);
+    refreshDetail(true);
+
+    if (opts.scroll) {
+      requestAnimationFrame(function () {
+        const target = document.querySelector('tr.job-row[data-key="' + CSS.escape(jobId) + '"]') ||
+          $('pinned-slot');
+        if (target && target.scrollIntoView) {
+          target.scrollIntoView({ behavior: REDUCED.matches ? 'auto' : 'smooth', block: 'center' });
+        }
+      });
+    }
+  }
+
+  function closeJob(fromHash) {
+    app.openJobId = null;
+    detail.id = null;
+    detail.job = null;
+    detail.missing = false;
+    drawerNode = null;
+    const slot = $('pinned-slot');
+    if (slot) { slot.hidden = true; slot.innerHTML = ''; }
+    if (!fromHash && location.hash && location.hash !== '#/') {
+      try { history.replaceState(null, '', '#/'); } catch (e) { location.hash = '#/'; }
+    }
+    if (app.lastState) {
+      patchQueue(app.lastState.queued || []);
+      patchJobs(app.lastState.jobs || []);
+    }
+  }
+
+  function focusHost(hostName) {
+    const el = document.querySelector('.host-bay[data-host="' + CSS.escape(hostName) + '"]');
+    if (!el) return;
+    el.scrollIntoView({ behavior: REDUCED.matches ? 'auto' : 'smooth', block: 'center' });
+    el.classList.add('flash');
+    setTimeout(function () { el.classList.remove('flash'); }, 900);
+  }
+
+  /* ------------------------------------------------------------- main poll */
+  function refreshState() {
+    if (app.pollBusy) return;
+    app.pollBusy = true;
+    api('/api/state')
+      .then(function (r) { return r.json(); })
+      .then(function (state) {
+        app.hadData = true;
+        app.lastState = state;
+        setConn('online', '在线');
+        setText($('hub-eyebrow'), state.version ? 'HUB v' + state.version : 'HUB');
+        setText($('foot-ver'), state.version ? 'hub v' + state.version : 'hub');
+        setText($('foot-updated'), fmtClock(new Date()));
+        patchKpis(state);
+        patchAlerts(state, '');
+        patchHosts(state.hosts || [], state.groups || {});
+        patchSlotMatrix(state.hosts || []);
+        patchQueue(state.queued || []);
+        patchJobs(state.jobs || []);
+        diffFeedFromState(state);
+        if (app.openJobId) mountPinnedIfNeeded(detail.job || findKnownJob(app.openJobId));
+        if (app.sse === 'idle') startSSE();
+      })
+      .catch(function (err) {
+        const msg = String(err && err.message || '');
+        if (msg === 'unauthorized') {
+          patchAlerts(null, '');
+          if (!app.hadData) {
+            const hb = $('hosts');
+            hb.classList.add('is-empty');
+            hb.innerHTML = '<div class="empty-line">–</div>';
+            $('queue').innerHTML = '<div class="empty-line">排队 · –</div>';
+            $('jobs').innerHTML = '<div class="empty-line">–</div>';
+            $('feed').innerHTML = '<div class="feed-empty">–</div>';
+            $('slot-matrix').innerHTML = '<div class="feed-empty" style="padding:2px 0">–</div>';
+          }
+        } else {
+          setConn('offline', '离线');
+          patchAlerts(app.lastState, '无法连接 hub');
+          if (!app.hadData) {
+            const hb = $('hosts');
+            hb.classList.add('is-empty');
+            hb.innerHTML = '<div class="empty-line">无法连接 hub</div>';
+            $('queue').innerHTML = '<div class="empty-line">排队 · –</div>';
+            $('jobs').innerHTML = '<div class="empty-line">无法连接 hub</div>';
+          }
+        }
+      })
+      .then(function () { app.pollBusy = false; });
+  }
+
+  function tickDurations() {
+    const nowSec = Date.now() / 1000;
+    document.querySelectorAll('[data-live-start]').forEach(function (el) {
+      const s = Number(el.dataset.liveStart);
+      if (s > 0) setText(el, fmtDur(nowSec - s));
+    });
+  }
+
+  function applyHash() {
+    const hash = location.hash || '';
+    const m = hash.match(/^#\/job\/(.+)$/);
+    if (m) {
+      openJob(decodeURIComponent(m[1]), { fromHash: true, scroll: true });
+    } else if (app.openJobId) {
+      closeJob(true);
+    }
+  }
+
+  /* ------------------------------------------------------------------ boot */
+  function boot() {
+    applyTheme(currentThemePref());
+    try {
+      applyRail(localStorage.getItem('calltable_rail') !== 'collapsed');
+    } catch (e) { applyRail(true); }
+
+    if (BOOT.beszel) {
+      const b = $('beszel');
+      if (b) { b.href = BOOT.beszel; b.hidden = false; }
+    }
+
+    $('hosts').innerHTML = '<div class="skel-line"></div>';
+    $('queue').innerHTML = '<div class="skel-line"></div>';
+    $('jobs').innerHTML = '<div class="skel-line"></div>';
+
+    $('theme-btn').addEventListener('click', cycleTheme);
+    $('rail-btn').addEventListener('click', function () {
+      const ws = $('workspace');
+      applyRail(ws.dataset.rail !== 'open');
+    });
+    $('token-btn').addEventListener('click', function () {
+      const box = $('tokenbox');
+      if (box.hidden) showTokenBox(true); else hideTokenBox();
+    });
+    $('token-close').addEventListener('click', hideTokenBox);
+    $('tokenbox').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const val = ($('tokeninput').value || '').trim();
+      try { localStorage.setItem('calltable_token', val); } catch (err) {}
+      location.reload();
+    });
+
+    const dlg = $('host-modal');
+    if (dlg) {
+      $('hm-close').addEventListener('click', closeHostModal);
+      dlg.addEventListener('close', function () { app.openHostModal = null; });
+      dlg.addEventListener('click', function (e) {
+        if (e.target === dlg) closeHostModal();
+      });
+    }
+
+    $('status-filter').addEventListener('click', function (e) {
+      const btn = e.target.closest ? e.target.closest('[data-filter]') : null;
+      if (!btn) return;
+      app.filterStatus = btn.dataset.filter;
+      Array.from($('status-filter').children).forEach(function (b) {
+        b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+      });
+      if (app.lastState) patchJobs(app.lastState.jobs || []);
+      if (app.openJobId) mountPinnedIfNeeded(detail.job || findKnownJob(app.openJobId));
+    });
+
+    const filterInput = $('job-filter');
+    filterInput.addEventListener('input', function () {
+      app.filterQuery = filterInput.value || '';
+      if (app.lastState) patchJobs(app.lastState.jobs || []);
+      if (app.openJobId) mountPinnedIfNeeded(detail.job || findKnownJob(app.openJobId));
+    });
+    filterInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && filterInput.value) {
+        filterInput.value = '';
+        app.filterQuery = '';
+        if (app.lastState) patchJobs(app.lastState.jobs || []);
+      }
+    });
+
+    $('feed-clear').addEventListener('click', function () {
+      app.feed = [];
+      renderFeed();
+    });
+
+    document.addEventListener('click', function (e) {
+      const openBtn = e.target.closest ? e.target.closest('[data-open-job]') : null;
+      if (openBtn) {
+        closeHostModal();
+        openJob(openBtn.dataset.openJob, { scroll: true });
+        return;
+      }
+      const openHostBtn = e.target.closest ? e.target.closest('[data-open-host]') : null;
+      if (openHostBtn) {
+        openHostModal(openHostBtn.dataset.openHost);
+        return;
+      }
+      const hostBtn = e.target.closest ? e.target.closest('[data-focus-host]') : null;
+      if (hostBtn) {
+        focusHost(hostBtn.dataset.focusHost);
+        openHostModal(hostBtn.dataset.focusHost);
+        return;
+      }
+      const hostBay = e.target.closest ? e.target.closest('.host-bay[data-host]') : null;
+      if (hostBay && !e.target.closest('a, button, input, select')) {
+        openHostModal(hostBay.dataset.host);
+        return;
+      }
+      const tr = e.target.closest ? e.target.closest('tr.job-row') : null;
+      if (tr) {
+        if (e.target.closest('a, input, select')) return;
+        const id = tr.dataset.key;
+        if (id) openJob(id, { toggle: true });
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      const dlg = $('host-modal');
+      if (e.key === 'Escape' && (!dlg || !dlg.open) && app.openJobId && document.activeElement !== filterInput) {
+        closeJob();
+      }
+    });
+
+    window.addEventListener('hashchange', applyHash);
+    window.addEventListener('resize', function () {
+      if (drawerNode && drawerNode.querySelector('details[data-fold="chart"][open]')) {
+        renderChart(drawerNode);
+      }
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        stopSSE();
+      } else {
+        refreshState();
+        if (app.openJobId && detail.follow) refreshDetail(false);
+        startSSE();
+      }
+    });
+
+    applyHash();
+    refreshState();
+    app.pollTimer = setInterval(function () {
+      if (document.hidden) return;
+      refreshState();
+      if (app.openJobId && detail.follow && (!detail.job || !isTerminal(detail.job.status))) {
+        refreshDetail(false);
+      }
+    }, 3000);
+    setInterval(function () {
+      if (!document.hidden) tickDurations();
+    }, 1000);
+  }
+
+  boot();
+})();

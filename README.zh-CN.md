@@ -35,22 +35,10 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
     <img src="docs/images/dashboard-light.png" width="100%"
-         alt="calltable 看板：主机卡片显示槽位占用，运行中和排队中的任务带排队位置和预计时间，下面是最近结果。">
+         alt="calltable 单页看板：分段槽位格阵主机舱、排队与任务表（行内折叠展开详情与日志）以及右侧实时动态栏。">
   </picture>
 </p>
-<p align="center"><sub>内置看板（演示数据）</sub></p>
-
-<p align="center">
-  <img src="docs/images/hall.jpg" width="100%"
-       alt="calltable 叫号大屏：翻牌大屏列出运行中、排队中和已完成的任务，下面是各主机的铭牌，右下角有一台出票机和一枚印章。">
-</p>
-<p align="center"><sub>同一份队列的翻牌大屏，地址是 <code>/hall</code>（演示数据）</sub></p>
-
-`/hall` 是给墙上大屏用的看板：一块 3D 翻牌大屏，数据同样来自 `/api/state`。
-新任务取号时出一张号票，任务结束时盖一个章。它需要 WebGL2（没有的话页面是同一份数据的列表），
-跟随系统的「减少动效」设置，支持 `?demo=1`（内置 24 秒演示循环，不读 hub 数据）、
-`?chrome=0`（隐藏按钮）和 `?q=0|1|2`（固定画质，不自动调节）。
-看日志、产物和取消任务仍在 `/` 的看板里。
+<p align="center"><sub>内置单页看板（暗/亮双主题跟随系统并可切换，演示数据）</sub></p>
 
 ## 目录
 
@@ -159,7 +147,6 @@ mkdir -p ~/.config/calltable
 cp config.example.json ~/.config/calltable/config.json   # 编辑 hosts/token
 python -m calltable hub --config ~/.config/calltable/config.json
 # 看板：http://127.0.0.1:8091/?token=<token>
-# 叫号大屏：http://127.0.0.1:8091/hall?token=<token>
 ```
 
 在每台干活的机器上运行执行器（Linux 上有 `systemd-run --user --scope` 就用它，没有就用普通进程组；这时 `memory_max` 是软上限：执行器采样整棵进程树的内存，进程之间共享的页只算一份（PSS），连续两次采样超过上限就停止任务）：

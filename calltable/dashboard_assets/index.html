@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230e1714'/%3E%3Crect x='2' y='2' width='28' height='28' rx='5' fill='none' stroke='%232e4a3e' stroke-width='1.5'/%3E%3Crect x='8' y='8' width='6.5' height='6.5' rx='1.5' fill='%235ad897'/%3E%3Crect x='17.5' y='8' width='6.5' height='6.5' rx='1.5' fill='%235cd6e6'/%3E%3Crect x='8' y='17.5' width='6.5' height='6.5' rx='1.5' fill='%23eab956'/%3E%3Crect x='17.5' y='17.5' width='6.5' height='6.5' rx='1.5' fill='none' stroke='%235ad897' stroke-width='1.5'/%3E%3C/svg%3E">
+<title>calltable</title>
+<script>
+(function(){try{var t=localStorage.getItem('calltable_theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;}}catch(e){}})();
+</script>
+<style>
+/*__DASHBOARD_CSS__*/
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand-group">
+    <a class="brand" href="#/" aria-label="calltable">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" fill="currentColor"/>
+          <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2" fill="currentColor" opacity=".55"/>
+          <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2" fill="currentColor" opacity=".55"/>
+          <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-eyebrow" id="hub-eyebrow">HUB</span>
+        <span class="brand-name">calltable</span>
+      </span>
+    </a>
+    <span class="conn" id="conn" role="status" aria-live="polite" data-state="connecting">
+      <i class="led" aria-hidden="true"></i>
+      <span class="conn-txt">连接中</span>
+    </span>
+  </div>
+
+  <div class="topbar-right">
+    <div class="kpi-strip" id="kpis" aria-label="实时指标">
+      <div class="kpi" data-kpi="running">
+        <span class="kpi-k">运行</span>
+        <span class="kpi-v num" id="kpi-running">0</span>
+      </div>
+      <div class="kpi" data-kpi="queued">
+        <span class="kpi-k">排队</span>
+        <span class="kpi-v num" id="kpi-queued">0</span>
+      </div>
+      <div class="kpi" data-kpi="hosts">
+        <span class="kpi-k">主机</span>
+        <span class="kpi-v num" id="kpi-hosts">0/0</span>
+      </div>
+      <div class="kpi" data-kpi="today">
+        <span class="kpi-k">今日</span>
+        <span class="kpi-v num" id="kpi-today">0</span>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn" type="button" id="theme-btn" aria-label="切换主题" title="切换主题（跟随系统 / 暗色 / 亮色）">
+        <span class="btn-ico" id="theme-ico" aria-hidden="true"></span>
+        <span class="btn-lbl" id="theme-lbl">自动</span>
+      </button>
+      <button class="btn" type="button" id="rail-btn" aria-pressed="true" title="展开或收起实时动态栏">
+        <span class="btn-ico" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/></svg>
+        </span>
+        <span class="btn-lbl hide-sm">动态</span>
+      </button>
+      <a class="btn" id="beszel" href="#" target="_blank" rel="noreferrer" hidden>
+        <span class="btn-ico" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12h3.5l2-5 3 10 2.2-6.2 1.6 3.2h4.7"/></svg>
+        </span>
+        <span class="btn-lbl hide-sm">监控</span>
+      </a>
+      <button class="btn" type="button" id="token-btn">Token</button>
+    </div>
+  </div>
+</header>
+
+<div class="banners">
+  <form class="banner banner-token" id="tokenbox" hidden autocomplete="off">
+    <label class="banner-tag" for="tokeninput">TOKEN</label>
+    <input id="tokeninput" type="password" autocomplete="off" spellcheck="false" placeholder="输入访问令牌">
+    <button class="btn btn-primary" type="submit">保存</button>
+    <button class="btn" type="button" id="token-close">关闭</button>
+  </form>
+
+  <div class="banner banner-alert" id="alertbar" role="alert" hidden></div>
+</div>
+
+<div class="workspace" id="workspace" data-rail="open">
+  <main class="stage">
+    <div id="pinned-slot" hidden></div>
+
+    <section class="zone" id="hosts-zone" aria-label="主机">
+      <div class="zone-head">
+        <h2 class="zone-title"><i class="zone-bar" aria-hidden="true"></i>主机</h2>
+        <span class="zone-meta num" id="hosts-meta">0/0</span>
+      </div>
+      <div class="hosts-grid" id="hosts"></div>
+    </section>
+
+    <section class="zone" id="queue-zone" aria-label="排队">
+      <div class="zone-head">
+        <h2 class="zone-title"><i class="zone-bar" aria-hidden="true"></i>排队</h2>
+        <span class="zone-meta num" id="queue-meta">0</span>
+      </div>
+      <div id="queue"></div>
+    </section>
+
+    <section class="zone" id="jobs-zone" aria-label="任务">
+      <div class="zone-head zone-head-wrap">
+        <div class="zone-title-group">
+          <h2 class="zone-title"><i class="zone-bar" aria-hidden="true"></i>任务</h2>
+          <span class="zone-meta num" id="jobs-meta">0</span>
+        </div>
+        <div class="zone-tools">
+          <div class="seg" id="status-filter" role="tablist" aria-label="状态筛选">
+            <button class="seg-btn" type="button" role="tab" data-filter="all" aria-selected="true">全部</button>
+            <button class="seg-btn" type="button" role="tab" data-filter="running" aria-selected="false">运行</button>
+            <button class="seg-btn" type="button" role="tab" data-filter="failed" aria-selected="false">异常</button>
+            <button class="seg-btn" type="button" role="tab" data-filter="succeeded" aria-selected="false">成功</button>
+          </div>
+          <label class="search-box">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+            <input id="job-filter" type="search" placeholder="筛选…" autocomplete="off" spellcheck="false" aria-label="筛选任务">
+          </label>
+        </div>
+      </div>
+      <div id="jobs"></div>
+    </section>
+
+    <noscript><div class="empty-line">需要启用 JavaScript。</div></noscript>
+  </main>
+
+  <aside class="rail" id="rail" aria-label="实时动态">
+    <section class="rail-panel rail-feed">
+      <div class="rail-head">
+        <div>
+          <div class="rail-eyebrow">LIVE LOG</div>
+          <h2 class="rail-title">实时动态</h2>
+        </div>
+        <div class="rail-tools">
+          <span class="chan-tag" id="sse-state">轮询</span>
+          <button class="btn btn-xs" type="button" id="feed-clear">清空</button>
+        </div>
+      </div>
+      <div class="feed-list" id="feed" aria-live="polite"></div>
+    </section>
+
+    <details class="rail-panel rail-matrix" open>
+      <summary class="rail-head rail-summary">
+        <div>
+          <div class="rail-eyebrow">SLOT MATRIX</div>
+          <h2 class="rail-title">槽位余量</h2>
+        </div>
+        <span class="fold-caret" aria-hidden="true"></span>
+      </summary>
+      <div class="matrix-body" id="slot-matrix"></div>
+    </details>
+  </aside>
+</div>
+
+<footer class="footbar">
+  <div class="foot-left">
+    <span class="mono" id="foot-ver">hub</span>
+    <span class="sep" aria-hidden="true">·</span>
+    <span id="foot-chan">3s 轮询</span>
+  </div>
+  <div class="foot-right num">
+    <span id="foot-count"></span>
+    <span class="sep" aria-hidden="true">·</span>
+    <span id="foot-updated">--:--:--</span>
+  </div>
+</footer>
+
+<dialog class="modal" id="host-modal" aria-labelledby="hm-title">
+  <div class="modal-head">
+    <div class="modal-title-group">
+      <i class="host-led" id="hm-led" aria-hidden="true"></i>
+      <h2 class="modal-title mono" id="hm-title">–</h2>
+      <span class="host-tags" id="hm-tags"></span>
+    </div>
+    <button class="btn btn-xs" type="button" id="hm-close" aria-label="关闭">关闭</button>
+  </div>
+  <div class="modal-body" id="hm-body"></div>
+</dialog>
+
+<script>
+window.__CT_BOOT__ = { token: __TOKEN__, beszel: __BESZEL__ };
+</script>
+<script>
+/*__DASHBOARD_JS__*/
+</script>
+</body>
+</html>
