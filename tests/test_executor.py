@@ -502,7 +502,7 @@ class ExecutorTests(unittest.TestCase):
         seen = {}
 
         def fake_enforce(runs_root, *, min_free_gb, runs_max_gb, protected,
-                         cache=None, scan_budget=None):
+                         cache=None, scan_budget=None, **_more):
             seen.update(min_free_gb=min_free_gb, runs_max_gb=runs_max_gb)
             return executor_module.disk.DiskStatus(min_free_gb=min_free_gb,
                                                   runs_max_gb=runs_max_gb)
@@ -912,6 +912,197 @@ class ArtifactRegexTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 1.0)
 
 
+
+
+class DiskAndJanitorTests(unittest.TestCase):
+    """磁盘清理与 janitor 的收尾（issue #19「磁盘」）：删不动的目录跨轮退避、
+    runs 里的符号链接不当 run 目录、janitor 各步互不拖累、每轮有界。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.config = make_config(self.root, runs_max_gb=1 / 1024)   # 1 MiB
+        self.client = FakeClient()
+        self.exec = Executor(self.config, client=self.client)
+        self.runs = self.exec.runs_root
+
+    def tearDown(self):
+        self.exec.stop()
+        self.tmp.cleanup()
+
+    def run_dir(self, name: str, finished: float, size: int = 1024 * 1024) -> Path:
+        path = self.runs / name
+        (path / "work").mkdir(parents=True)
+        (path / "work" / "blob.bin").write_bytes(b"x" * size)
+        (path / executor_module.disk.FINISHED_MARKER).write_text(str(finished))
+        return path
+
+    @contextlib.contextmanager
+    def undeletable(self, *names: str):
+        """rmtree 对这些目录什么都删不掉；记下每次尝试。"""
+        attempts: list[str] = []
+        original = executor_module.disk.shutil.rmtree
+
+        def fake(path, ignore_errors=False):
+            attempts.append(Path(path).name)
+            if Path(path).name not in names:
+                original(path, ignore_errors=ignore_errors)
+
+        with mock.patch.object(executor_module.disk.shutil, "rmtree", fake), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            yield attempts
+
+    # -------------------------------------------------- 跨轮退避
+    def test_undeletable_run_is_not_retried_on_every_round(self):
+        # 磁盘告急时清理几秒一轮；删不动的目录每轮都重新走一遍整棵树没有意义。
+        self.run_dir("stuck", finished=1000, size=2 * 1024 * 1024)
+        with self.undeletable("stuck") as attempts:
+            for _ in range(6):
+                status = self.exec.cleanup_disk()
+        self.assertEqual(attempts.count("stuck"), 1)
+        self.assertEqual(status.undeletable, ["stuck"])
+        self.assertTrue(status.low)
+
+    def test_backoff_expires_and_then_doubles(self):
+        self.run_dir("stuck", finished=1000, size=2 * 1024 * 1024)
+        clock = {"now": 1000.0}
+        with self.undeletable("stuck") as attempts, \
+                mock.patch.object(executor_module.time, "monotonic",
+                                  lambda: clock["now"]):
+            self.exec.cleanup_disk()
+            first = executor_module.DISK_STUCK_BACKOFF
+            clock["now"] += first - 1
+            self.exec.cleanup_disk()
+            self.assertEqual(attempts.count("stuck"), 1)
+            clock["now"] += 2                       # 过了第一次退避
+            self.exec.cleanup_disk()
+            self.assertEqual(attempts.count("stuck"), 2)
+            clock["now"] += first + 1               # 第二次退避翻倍：还不到
+            self.exec.cleanup_disk()
+            self.assertEqual(attempts.count("stuck"), 2)
+            clock["now"] += first
+            self.exec.cleanup_disk()
+            self.assertEqual(attempts.count("stuck"), 3)
+
+    def test_other_runs_are_still_cleaned_while_one_is_backing_off(self):
+        self.run_dir("stuck", finished=1000, size=2 * 1024 * 1024)
+        with self.undeletable("stuck") as attempts:
+            self.exec.cleanup_disk()
+            later = self.run_dir("later", finished=2000)
+            self.exec.cleanup_disk()
+        self.assertFalse(later.exists())
+        self.assertEqual(attempts.count("stuck"), 1)
+
+    def test_retention_pass_shares_the_backoff(self):
+        # 过了保留期却删不掉的目录：保留期清理同样不该每轮都把它走一遍。
+        stuck = self.run_dir("job-stuck", finished=1000, size=2 * 1024 * 1024)
+        (stuck / ".retention").write_text("0", encoding="utf-8")
+        gone = self.runs / "job-gone"
+        gone.mkdir()
+        (gone / ".retention").write_text("0", encoding="utf-8")
+        attempts: list[str] = []
+        original = shutil.rmtree
+
+        def fake(path, ignore_errors=False):
+            attempts.append(Path(path).name)
+            if Path(path).name != "job-stuck":
+                original(path, ignore_errors=ignore_errors)
+
+        with mock.patch.object(executor_module.shutil, "rmtree", fake):
+            for _ in range(4):
+                self.exec.janitor()
+        self.assertEqual(attempts.count("job-stuck"), 1)
+        self.assertFalse(gone.exists())
+        self.assertIn("job-stuck", self.exec._disk_stuck)
+        # 水位清理这边也不再去碰它（同一份记账）：runs 超了水位，它是唯一的
+        # 候选，仍然一次都不试。
+        with self.undeletable("job-stuck") as watermark_attempts:
+            status = self.exec.cleanup_disk()
+        self.assertTrue(status.low)
+        self.assertEqual(status.undeletable, ["job-stuck"])
+        self.assertEqual(watermark_attempts, [])
+
+    def test_backoff_is_forgotten_once_the_directory_is_gone(self):
+        stuck = self.run_dir("stuck", finished=1000, size=2 * 1024 * 1024)
+        with self.undeletable("stuck"):
+            self.exec.cleanup_disk()
+        self.assertIn("stuck", self.exec._disk_stuck)
+        shutil.rmtree(stuck)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.exec.cleanup_disk()
+        self.assertEqual(self.exec._disk_stuck, {})
+
+    # -------------------------------------------------- 符号链接
+    def test_janitor_and_orphan_reclaim_ignore_symlinks_in_runs_root(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / ".running").write_text("some-other-worker", encoding="utf-8")
+        (outside / ".pid").write_text("1", encoding="utf-8")
+        (outside / ".retention").write_text("0", encoding="utf-8")
+        (outside / "keep.txt").write_text("precious", encoding="utf-8")
+        link = self.runs / "job-link"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create a directory symlink here: {exc}")
+        with mock.patch.object(self.exec, "_pid_matches", return_value=True), \
+                mock.patch.object(self.exec, "_kill_tree") as kill, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.exec._reclaim_orphans()
+            self.exec.janitor()
+        kill.assert_not_called()
+        self.assertEqual([path for path, _ in self.client.posts], [],
+                         "a symlink is not an orphaned job")
+        self.assertTrue((outside / ".running").exists())
+        self.assertTrue((outside / "keep.txt").exists())
+        self.assertTrue(link.is_symlink())
+
+    # -------------------------------------------------- janitor 各步互不拖累
+    def test_one_failing_step_does_not_skip_the_others(self):
+        calls: list[str] = []
+        with mock.patch.object(self.exec, "cleanup_disk",
+                               side_effect=RuntimeError("disk probe exploded")), \
+                mock.patch.object(self.exec, "janitor",
+                                  side_effect=lambda: calls.append("retention")), \
+                mock.patch.object(self.exec, "_has_unsent_results",
+                                  return_value=True), \
+                mock.patch.object(self.exec, "replay_pending",
+                                  side_effect=lambda *a, **k: calls.append("replay")), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.exec._janitor_round()
+        self.assertEqual(sorted(calls), ["replay", "retention"])
+        self.assertIn("disk probe exploded", stderr.getvalue())
+
+    def test_a_hung_git_prune_cannot_stall_the_janitor(self):
+        (self.exec.mirror_root / "demo.git").mkdir(parents=True)
+        (self.exec.mirror_root / "other.git").mkdir(parents=True)
+        seen: list[dict] = []
+
+        def git(args, **kwargs):
+            seen.append(kwargs)
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+
+        with mock.patch.object(executor_module.gitops, "git", side_effect=git), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.exec.janitor()          # 不抛、不挂
+        self.assertEqual(len(seen), 2, "every mirror is still visited")
+        self.assertTrue(all(kwargs.get("timeout") for kwargs in seen),
+                        "git worktree prune must run with a timeout")
+
+    # -------------------------------------------------- 有界预算
+    def test_retention_pass_stops_at_its_budget_and_reports_leftovers(self):
+        for index in range(4):
+            path = self.runs / f"job-{index}"
+            path.mkdir()
+            (path / ".retention").write_text("0", encoding="utf-8")
+        with mock.patch.object(executor_module, "JANITOR_BUDGET", 0):
+            unfinished = self.exec.janitor()
+        left = sorted(path.name for path in self.runs.iterdir())
+        self.assertTrue(unfinished, "leftovers must be reported to the loop")
+        self.assertEqual(len(left), 3, "one directory per round at the very least")
+        self.assertFalse(self.exec.janitor(), "nothing left: a normal round")
+        self.assertEqual(list(self.runs.iterdir()), [])
 
 
 class ArtifactClient(FakeClient):

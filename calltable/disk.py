@@ -59,6 +59,18 @@ class DiskStatus:
         }
 
 
+def is_link(path: Path) -> bool:
+    """符号链接，或 Windows 上的目录联接（junction）。
+
+    runs 目录里的这种条目指向别处，不是 run 目录：它指向的东西不算 runs 的
+    大小，清理、保留期和孤儿回收也都不碰它。
+    """
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
+        return False
+
+
 def directory_size(path: Path, deadline: float | None = None) -> int:
     """目录总大小；符号链接不跟随，错误静默跳过。超过 deadline 提前返回。"""
     total = 0
@@ -66,7 +78,7 @@ def directory_size(path: Path, deadline: float | None = None) -> int:
         if deadline is not None and time.monotonic() >= deadline:
             break
         dirnames[:] = [name for name in dirnames
-                       if not (Path(dirpath) / name).is_symlink()]
+                       if not is_link(Path(dirpath) / name)]
         for name in filenames:
             try:
                 entry = os.lstat(os.path.join(dirpath, name))
@@ -97,7 +109,7 @@ def cleanup_candidates(runs_root: Path, protected: set[str]) -> list[Path]:
     except OSError:
         return candidates
     for entry in entries:
-        if not entry.is_dir() or entry.name in protected:
+        if is_link(entry) or not entry.is_dir() or entry.name in protected:
             continue
         if (entry / ".running").exists():
             continue
@@ -123,7 +135,7 @@ def runs_size(runs_root: Path, cache: dict | None = None,
         return 0, False
     for entry in entries:
         try:
-            if not entry.is_dir():
+            if is_link(entry) or not entry.is_dir():
                 continue
             mtime = entry.stat().st_mtime
         except OSError:
@@ -204,13 +216,21 @@ def _known_size(run_dir: Path, cache: dict | None) -> int:
 def enforce(runs_root: Path, *, min_free_gb: float, runs_max_gb: float,
             protected: set[str] | None = None, free_fn=None,
             max_removals: int = 400, cache: dict | None = None,
-            scan_budget: float = DEFAULT_SCAN_BUDGET) -> DiskStatus:
+            scan_budget: float = DEFAULT_SCAN_BUDGET,
+            skip: set[str] | None = None,
+            budget: float | None = None) -> DiskStatus:
     """检查水位；不够就删最旧的已结束目录。返回最终状态。
 
     删除可能很慢（几十 GB 的 run 目录），调用方要放在后台线程/janitor 里。
     删不干净的目录（典型是容器以 root 写进来、执行器用户删不动的文件）本轮
     不再重试，记进 ``status.undeletable``，接着删下一个；否则它会一直是
     「最旧的候选」，循环永远退不出来。
+
+    ``skip``：调用方知道暂时删不动的目录名（上几轮试过，还在退避里）。这一轮
+    不去碰它们，但只要仍然是清理候选，照样记进 ``status.undeletable``。
+    ``budget``：这一轮最多删这么多秒；到点就返回，没删完的下一轮接着删。
+    每轮至少试一个目录：预算再小，要么删掉一个，要么确认它删不动（调用方下
+    一轮会跳过它），不会原地不动。水位判断本身不受这两个参数影响。
     """
     protected = protected or set()
     free_fn = free_fn or (lambda path: shutil.disk_usage(path).free)
@@ -219,6 +239,12 @@ def enforce(runs_root: Path, *, min_free_gb: float, runs_max_gb: float,
                      cache=cache, scan_budget=scan_budget)
     reason = status.reason
     stuck: set[str] = set()
+    if reason and skip:
+        for entry in cleanup_candidates(runs_root, protected):
+            if entry.name in skip:
+                stuck.add(entry.name)
+                status.undeletable.append(entry.name)
+    deadline = None if budget is None else time.monotonic() + max(0.0, budget)
     while reason and status.reclaimed < max_removals:
         candidates = [entry for entry in cleanup_candidates(runs_root, protected)
                       if entry.name not in stuck]
@@ -246,6 +272,8 @@ def enforce(runs_root: Path, *, min_free_gb: float, runs_max_gb: float,
             except OSError:
                 status.free += size
         reason = _over_reason(status)
+        if deadline is not None and time.monotonic() >= deadline:
+            break
 
     status.low = bool(reason)
     status.reason = reason

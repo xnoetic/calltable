@@ -161,6 +161,97 @@ class DiskGuardTests(unittest.TestCase):
         self.assertFalse(status.low)
         self.assertEqual(status.to_dict()["disk_undeletable"], 1)
 
+    # ------------------------------------------------- 跨轮退避（由调用方记账）
+    def test_skipped_run_is_reported_but_not_attempted(self):
+        # 上一轮删不动的目录由执行器记着、过一阵再试：这一轮传进 skip 的名字
+        # 一次 rmtree 都不做，但照样算在 undeletable 里（上报口径不变）。
+        stuck = self._run("stuck", 2, finished_at=1000)
+        old = self._run("old", 2, finished_at=2000)
+        self._run("new", 2, finished_at=3000)
+        original = disk.shutil.rmtree
+        attempts: list[str] = []
+
+        def recording_rmtree(path, ignore_errors=False):
+            attempts.append(Path(path).name)
+            original(path, ignore_errors=ignore_errors)
+
+        disk.shutil.rmtree = recording_rmtree
+        try:
+            status = disk.enforce(self.root, min_free_gb=0,
+                                  runs_max_gb=4.5 / 1024,
+                                  free_fn=lambda path: 500 * GB, cache={},
+                                  skip={"stuck", "not-there"})
+        finally:
+            disk.shutil.rmtree = original
+        self.assertEqual(attempts, ["old"])
+        self.assertEqual(status.undeletable, ["stuck"])
+        self.assertTrue(stuck.exists())
+        self.assertFalse(old.exists())
+        self.assertFalse(status.low)
+
+    def test_nothing_is_reported_while_the_watermark_is_fine(self):
+        self._run("stuck", 2, finished_at=1000)
+        status = disk.enforce(self.root, min_free_gb=0, runs_max_gb=1,
+                              free_fn=lambda path: 500 * GB, skip={"stuck"})
+        self.assertFalse(status.low)
+        self.assertEqual(status.undeletable, [])
+
+    # ------------------------------------------------- 有界预算
+    def test_cleanup_round_stops_at_its_time_budget(self):
+        # 预算用完就收手，剩下的下一轮接着删；但每轮至少试一个，预算再小
+        # 也有进度。
+        runs = [self._run(f"r{index}", 2, finished_at=1000 + index)
+                for index in range(4)]
+        status = disk.enforce(self.root, min_free_gb=0, runs_max_gb=1 / 1024,
+                              free_fn=lambda path: 500 * GB, cache={}, budget=0)
+        self.assertEqual(status.reclaimed, 1)
+        self.assertFalse(runs[0].exists())
+        self.assertTrue(all(run.exists() for run in runs[1:]))
+        self.assertTrue(status.low)
+        # 不给预算（默认）：一轮删到水位以下为止。
+        status = disk.enforce(self.root, min_free_gb=0, runs_max_gb=1 / 1024,
+                              free_fn=lambda path: 500 * GB, cache={})
+        self.assertEqual(status.reclaimed, 3)
+        self.assertFalse(status.low)
+
+    # ------------------------------------------------- 符号链接
+    def _link(self, name: str, target: Path) -> Path:
+        link = self.root / name
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create a directory symlink here: {exc}")
+        return link
+
+    def test_symlink_in_runs_root_is_not_counted_as_a_run(self):
+        # runs 目录里的符号链接指向别处：不是 run 目录。把它指向的目录算进
+        # runs 大小会让主机无缘无故超水位（而且删不掉，一直超）。
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "work").mkdir(parents=True)
+        (outside / "work" / "blob.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+        (outside / disk.FINISHED_MARKER).write_text("1")
+        self._link("job-link", outside)
+        self._run("real", 1, finished_at=2000)
+        size, partial = disk.runs_size(self.root, cache={})
+        self.assertFalse(partial)
+        self.assertLess(size, 2 * 1024 * 1024)
+        self.assertEqual([path.name for path in
+                          disk.cleanup_candidates(self.root, set())], ["real"])
+
+    def test_cleanup_never_touches_a_symlink_or_its_target(self):
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "work").mkdir(parents=True)
+        (outside / "work" / "blob.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+        link = self._link("job-link", outside)
+        real = self._run("real", 2, finished_at=2000)
+        status = disk.enforce(self.root, min_free_gb=0, runs_max_gb=1 / 1024,
+                              free_fn=lambda path: 500 * GB, cache={})
+        self.assertFalse(real.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((outside / "work" / "blob.bin").exists())
+        self.assertEqual(status.undeletable, [])
+        self.assertFalse(status.low, status.reason)
+
     def test_cleanup_accounts_victims_with_their_cached_size(self):
         runs = [self._run(f"r{index}", 2, finished_at=1000 + index)
                 for index in range(3)]

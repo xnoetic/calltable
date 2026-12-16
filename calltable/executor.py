@@ -79,6 +79,18 @@ REPLAY_BACKOFF_MAX = 600.0
 PENDING_TMP_SUFFIX = ".tmp"
 #: 磁盘/runs 大小的全量扫描至少隔这么久（walk 巨型 node_modules 很贵）。
 DISK_SCAN_INTERVAL = 60.0
+#: 删不动的 run 目录（典型是容器以 root 写进来的文件）隔多久再试：每试一次都要
+#: 把整棵树走一遍，而磁盘告急时清理几秒就来一轮。5 分钟起，翻倍，最长 1 小时。
+DISK_STUCK_BACKOFF = 300.0
+DISK_STUCK_BACKOFF_MAX = 3600.0
+#: 一轮水位清理 / 一轮保留期清理最多删这么久；没删完的下一轮接着删。
+DISK_CLEANUP_BUDGET = 300.0
+JANITOR_BUDGET = 300.0
+#: janitor 两轮之间的间隔；上一轮因为预算没干完时改用短间隔。
+JANITOR_INTERVAL = 600.0
+JANITOR_BUSY_INTERVAL = 30.0
+#: ``git worktree prune`` 的超时：挂住的 git 不能把 janitor 线程永远占住。
+GIT_PRUNE_TIMEOUT = 120.0
 #: 调整任务进程 OOM 权重的 procfs 入口（只在 Linux 上存在）。
 OOM_SCORE_ADJ_PATH = "/proc/self/oom_score_adj"
 #: 只给执行器自己用的 hub 凭据：不随环境变量传给任务命令（Cloud Run 上它们
@@ -329,6 +341,8 @@ class Executor:
         #: janitor 和按需清理都会调 cleanup_disk；同一时刻只让一份在删。
         self._disk_cleanup_running = threading.Lock()
         self._disk_undeletable_logged: list[str] = []
+        #: 删不动的 run 目录：名字 → (下次可以再试的时刻, 当前退避秒数)。
+        self._disk_stuck: dict[str, tuple[float, float]] = {}
 
         self.use_systemd, self.systemd_reason = self._decide_systemd()
 
@@ -415,16 +429,39 @@ class Executor:
 
     def _janitor_loop(self) -> None:
         while not self._stop.is_set():
+            unfinished = self._janitor_round()
+            self._stop.wait(JANITOR_BUSY_INTERVAL if unfinished
+                            else JANITOR_INTERVAL)
+
+    def _janitor_round(self) -> bool:
+        """跑一轮后台维护；返回是否还有活没干完（下一轮提早来）。
+
+        三步互不相干：没送达的终态、磁盘水位、过期目录。每步单独兜底，一步
+        抛异常不能让其余两步这一轮不跑（下一轮在 10 分钟之后）；重放排最前，
+        它最便宜也最要紧，不该排在可能删上几分钟目录的后两步后面。
+        """
+        unfinished = False
+        for name, step in (("pending replay", self._replay_if_unsent),
+                           ("disk watermark", self._cleanup_disk_step),
+                           ("retention", self.janitor)):
+            if self._stop.is_set():
+                break
             try:
-                self.cleanup_disk()
-                self.janitor()
-                # 上次没送达的终态：定期重试，别等下一次重启。
-                if self._has_unsent_results():
-                    self.replay_pending()
-            except Exception as exc:  # pragma: no cover
-                print(f"[exec] janitor: {type(exc).__name__}: {exc}",
+                unfinished = bool(step()) or unfinished
+            except Exception as exc:
+                print(f"[exec] janitor: {name}: {type(exc).__name__}: {exc}",
                       file=sys.stderr, flush=True)
-            self._stop.wait(600)
+        return unfinished
+
+    def _replay_if_unsent(self) -> bool:
+        # 上次没送达的终态：定期重试，别等下一次重启。
+        if self._has_unsent_results():
+            self.replay_pending()
+        return False
+
+    def _cleanup_disk_step(self) -> bool:
+        self.cleanup_disk()
+        return False
 
     # ------------------------------------------------------------ 心跳/领取
     def heartbeat(self) -> bool:
@@ -477,15 +514,22 @@ class Executor:
         if not self._disk_cleanup_running.acquire(blocking=False):
             return self._disk_status
         try:
+            now_ts = time.monotonic()
             with self._lock:
                 protected = set(self._active_jobs)
+                # 上几轮删不动、还在退避里的目录这一轮不碰。
+                backing_off = {name for name, (retry_at, _) in
+                               self._disk_stuck.items() if retry_at > now_ts}
             status = disk.enforce(
                 self.runs_root,
                 min_free_gb=self.config.min_free_gb,
                 runs_max_gb=self.config.runs_max_gb,
                 protected=protected,
                 cache=self._run_size_cache,
-                scan_budget=self.config.disk_scan_budget)
+                scan_budget=self.config.disk_scan_budget,
+                skip=backing_off,
+                budget=DISK_CLEANUP_BUDGET)
+            self._note_undeletable(status.undeletable, backing_off)
         finally:
             self._disk_cleanup_running.release()
         self._disk_status = status
@@ -502,6 +546,22 @@ class Executor:
                   f"user?), skipped: {shown}", file=sys.stderr, flush=True)
         self._disk_undeletable_logged = stuck
         return status
+
+    def _note_undeletable(self, undeletable: list[str],
+                          backing_off: set[str]) -> None:
+        """给这一轮真试过、又没删掉的目录记（或加长）退避；目录没了就忘掉。"""
+        now_ts = time.monotonic()
+        with self._lock:
+            for name in undeletable:
+                if name in backing_off:
+                    continue
+                previous = self._disk_stuck.get(name, (0.0, 0.0))[1]
+                delay = min(DISK_STUCK_BACKOFF_MAX,
+                            previous * 2 if previous else DISK_STUCK_BACKOFF)
+                self._disk_stuck[name] = (now_ts + delay, delay)
+            for name in list(self._disk_stuck):
+                if not os.path.lexists(self.runs_root / name):
+                    del self._disk_stuck[name]
 
     def request_disk_cleanup(self) -> bool:
         """单飞地启动一次后台清理；已在跑就返回 False。"""
@@ -599,7 +659,8 @@ class Executor:
         except OSError:
             return
         for entry in entries:
-            if not entry.is_dir():
+            # runs 里的符号链接指向别处：不是上一个实例留下的任务目录。
+            if disk.is_link(entry) or not entry.is_dir():
                 continue
             marker = entry / ".running"
             if not marker.exists():
@@ -1539,7 +1600,7 @@ class Executor:
                 here = ()
             kept = []
             for name in sorted(dirnames):
-                if (Path(dirpath) / name).is_symlink():
+                if disk.is_link(Path(dirpath) / name):
                     continue
                 if name in ARTIFACT_SKIP_DIRS and not any(
                         _names_directory(parts, (*here, name))
@@ -1644,12 +1705,30 @@ class Executor:
         except OSError:
             pass
 
-    def janitor(self) -> None:
-        """清掉过期 run 目录；正在跑的（.running）不碰，最后统一 worktree prune。"""
+    def janitor(self) -> bool:
+        """清掉过期 run 目录；正在跑的（.running）不碰，最后统一 worktree prune。
+
+        一轮最多删 :data:`JANITOR_BUDGET` 秒（至少删一个）；到点还有过期目录没
+        删就返回 True，由 janitor 循环提早安排下一轮。runs 里的符号链接不是 run
+        目录，不看也不删。
+        """
         cutoff = now()
-        removed = 0
-        for entry in self.runs_root.iterdir():
-            if not entry.is_dir():
+        deadline = time.monotonic() + JANITOR_BUDGET
+        unfinished = False
+        # 和水位清理共用同一份「删不动」的退避：过期了却删不掉的目录不必每轮
+        # 都把整棵树再走一遍。
+        with self._lock:
+            backing_off = {name for name, (retry_at, _) in
+                           self._disk_stuck.items() if retry_at > time.monotonic()}
+        stuck: list[str] = []
+        try:
+            entries = sorted(self.runs_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if disk.is_link(entry) or not entry.is_dir():
+                continue
+            if entry.name in backing_off:
                 continue
             marker = entry / ".running"
             if marker.exists():
@@ -1664,7 +1743,7 @@ class Executor:
                     continue
             marker = entry / ".retention"
             try:
-                deadline = float(marker.read_text().strip())
+                expires = float(marker.read_text().strip())
             except (OSError, ValueError):
                 try:
                     age = cutoff - entry.stat().st_mtime
@@ -1672,14 +1751,28 @@ class Executor:
                     continue
                 if age < self.config.retention_failure:
                     continue
-                deadline = 0
-            if deadline > cutoff:
+                expires = 0
+            if expires > cutoff:
                 continue
+            if unfinished:
+                break  # 预算用完之后只是确认「还有没删的」，不再删
             shutil.rmtree(entry, ignore_errors=True)
-            removed += 1
+            if os.path.lexists(entry):
+                stuck.append(entry.name)
+            if time.monotonic() >= deadline:
+                unfinished = True
+        else:
+            unfinished = False
+        self._note_undeletable(stuck, backing_off)
         # 旧版本用 worktree 建检出；每轮 prune 一次，清掉历史遗留登记（I5）。
         for mirror in self.mirror_root.glob("*.git"):
-            gitops.git(["-C", str(mirror), "worktree", "prune"], check=False)
+            try:
+                gitops.git(["-C", str(mirror), "worktree", "prune"], check=False,
+                           timeout=GIT_PRUNE_TIMEOUT)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"[exec] janitor: git worktree prune in {mirror.name}: "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return unfinished
 
 
 class LogPump:
