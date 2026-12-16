@@ -563,6 +563,7 @@ ct run    snapshot the worktree and submit a job
           --slot S --lock L (repeatable) --no-lock
           --timeout 3h --label TEXT --agent NAME
           --base-ref origin/main | --no-base-ref
+            (the commit must contain the base ref, else rejected)
           --notify URL (repeatable, 0.3: signed job.started/finished)
           --idempotency-key KEY (0.3: retries reuse one ticket)
           --hold-while-alive [--hold-timeout 180s] (0.3: cancel if the
@@ -669,6 +670,14 @@ Notes:
   `CALLTABLE_AGENT`) is stored separately so you can tell sessions apart.
 * `ct run` only reads your worktree: it builds the snapshot with a temporary
   `GIT_INDEX_FILE`, so `.git/index`, `HEAD` and the working tree are untouched.
+* The submitted commit must already contain the baseline (`origin/main` by
+  default). `ct run` asks the remote where `main` is now (`git ls-remote`,
+  read-only) and the hub re-checks against its mirror and its `upstreams`
+  fetch; a branch that lacks it is rejected before it takes a ticket, with
+  exit code `2` and a message recommending `git fetch origin && git merge
+  origin/main` and resubmitting. The session decides what to do next;
+  `--no-base-ref` skips the check for a run that deliberately verifies a
+  commit without `main`.
 * Jobs receive `CALLTABLE_JOB_ID`, `CALLTABLE_PROJECT`, `CALLTABLE_HOST`,
   `CALLTABLE_SHA`, `CALLTABLE_BASE_SHA`, `CALLTABLE_DIRTY`,
   `CALLTABLE_BASE_REF_SHA`, `CALLTABLE_SUBMITTER`, plus isolated `TMPDIR`/`TMP`/

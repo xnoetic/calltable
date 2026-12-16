@@ -44,7 +44,7 @@ The hub advertises what it supports in `GET /api/health`:
   "ok": true,
   "version": "0.3.0",
   "capabilities": ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                    "idempotency", "queue_hold"],
+                    "idempotency", "queue_hold", "base_check"],
   "webhooks": {"enabled": true, "signature_version": "v1"}
 }
 ```
@@ -276,6 +276,41 @@ job object, already enriched with `queue` (§3), `webhooks`, and
 `hold_seconds`. `idempotency_key` is echoed on the job. If a webhook is
 requested but the hub has no signing secret configured, the request fails with
 `400` and an explanatory message; the hub never accepts unsigned deliveries.
+
+**Baseline check (`base_check` capability).** When the request names a
+`base_ref` (`ct run` sends `origin/main` unless `--no-base-ref`), the commit
+`sha` must already contain the baseline, otherwise the job is rejected before
+it takes a ticket. The hub checks, in its mirror, that each of these is an
+ancestor of `sha` (or `sha` itself):
+
+* `base_ref_sha`, the baseline the client shipped;
+* when `base_ref` is `origin/main` and the project has an `upstreams` entry,
+  the hub's own fetch of the upstream `main` (`refs/calltable/upstream/main`),
+  which catches a client whose local `origin/main` is stale.
+
+A baseline commit that the mirror does not have is skipped (the hub cannot
+decide). A rejection is `409 Conflict` with:
+
+```json
+{
+  "error": "verification rejected: commit 1a2b3c4d5e6f does not contain origin/main 9f8e7d6c5b4a. ...",
+  "code": "base_not_merged",
+  "sha": "<sha>",
+  "base_ref": "origin/main",
+  "base_ref_sha": "<the baseline that is missing>"
+}
+```
+
+`error` is written for the submitting session (often an AI agent): it
+recommends `git fetch origin && git merge origin/main` and resubmitting, and
+names `--no-base-ref` for a run that deliberately verifies a commit without the
+baseline. The caller decides what to do; the hub does not merge anything.
+
+`ct run` performs the same check before uploading: it asks the remote where the
+baseline branch is now (`git ls-remote`, read-only, falling back to the local
+ref when the remote is unreachable), rejects with the same message and exit
+code `2` when the commit lacks it, and otherwise ships the fresher remote sha
+as `base_ref_sha`.
 
 ### 4.2 `POST /api/jobs/<id>/heartbeat` (new)
 

@@ -58,7 +58,24 @@ MAX_JOB_WEBHOOKS = 10
 IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                "idempotency", "queue_hold", "exec_attach", "cloudrun"]
+                "idempotency", "queue_hold", "exec_attach", "cloudrun",
+                "base_check"]
+
+
+class BaseNotMerged(ValueError):
+    """要验证的提交不包含基线（origin/main）：拒绝验收，HTTP 409。"""
+
+    code = "base_not_merged"
+
+    def __init__(self, message: str, *, sha: str, base_ref: str, base_sha: str):
+        super().__init__(message)
+        self.sha = sha
+        self.base_ref = base_ref
+        self.base_sha = base_sha
+
+    def payload(self) -> dict:
+        return {"error": str(self), "code": self.code, "sha": self.sha,
+                "base_ref": self.base_ref, "base_ref_sha": self.base_sha}
 
 
 class Hub:
@@ -437,6 +454,9 @@ class Hub:
                 raise ValueError("bundle belongs to another project")
             if self.bundle_path(bundle_id) is None:
                 raise ValueError("bundle path rejected")
+        self._check_base_merged(project, str(body.get("sha") or ""),
+                                str(body.get("base_ref") or ""),
+                                str(body.get("base_ref_sha") or ""))
         webhooks = self._job_webhooks(body)
         hold_seconds = self._job_hold_seconds(body)
         artifact_patterns = self._job_artifact_patterns(body)
@@ -463,6 +483,39 @@ class Hub:
             targets=targets, webhooks=webhooks, hold_seconds=hold_seconds,
             idempotency=idempotency, artifact_patterns=artifact_patterns)
         return job
+
+    def _check_base_merged(self, project: str, sha: str, base_ref: str,
+                           base_ref_sha: str) -> None:
+        """要验证的提交必须已经包含基线，否则拒绝验收（BaseNotMerged → 409）。
+
+        基线有两个来源：客户端送来的 ``base_ref_sha``（它本地的 origin/main），
+        以及配置了 ``upstreams`` 时 hub 自己拉的上游 main（客户端的
+        origin/main 可能好几天没 fetch）。只在基线是 origin/main 时才拿上游
+        main 比。镜像里缺提交（判断不了）时放行，由客户端那一侧的检查兜底；
+        ``--no-base-ref``（没有 base_ref）不检查。
+        """
+        if not sha or not base_ref:
+            return
+        mirror = self.mirror_dir / f"{project}.git"
+        if not (mirror / "HEAD").exists() or not gitops.has_commit(mirror, sha):
+            return
+        candidates: list[tuple[str, str]] = []
+        if base_ref_sha:
+            candidates.append((base_ref_sha, ""))
+        if (gitops.remote_ref_name(base_ref) == "refs/remotes/origin/main"
+                and project in self.config.upstreams):
+            upstream = gitops.rev_parse(mirror, "refs/calltable/upstream/main")
+            if upstream and upstream != base_ref_sha:
+                candidates.append((upstream, "upstream main as fetched by the "
+                                   "hub; your local origin/main may be "
+                                   "out of date"))
+        for base, where in candidates:
+            if not gitops.has_commit(mirror, base):
+                continue
+            if gitops.is_ancestor(mirror, base, sha) is False:
+                raise BaseNotMerged(
+                    gitops.base_not_merged_message(sha, base_ref, base, where),
+                    sha=sha, base_ref=base_ref, base_sha=base)
 
     @staticmethod
     def _job_artifact_patterns(body: dict) -> list[str] | None:
@@ -1672,6 +1725,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200 if replay else 201, payload, headers=headers)
         except IdempotencyConflict as exc:
             return self._error(409, str(exc))
+        except BaseNotMerged as exc:
+            return self._json(409, exc.payload())
         except ValueError as exc:
             return self._error(400, str(exc))
 

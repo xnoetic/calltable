@@ -36,7 +36,13 @@ called. Do not stand at the counter asking "is it ready?" in a loop.
 7. Prefer leaving a phone number for long runs:
    `ct run --detach --notify <webhook-url> ...` sends signed
    `job.started` / `job.finished` events, so you can stop waiting entirely.
-8. Before reporting a failure, read the verdict, not just the exit code:
+8. Your branch must already contain the latest `origin/main`. If `ct run`
+   answers `verification rejected: ... does not contain origin/main`, nothing
+   was queued: merge it (`git fetch origin && git merge origin/main`, resolve
+   conflicts, rerun the related tests locally) and resubmit, or explain why
+   this run deliberately targets a commit without `main` and use
+   `--no-base-ref`.
+9. Before reporting a failure, read the verdict, not just the exit code:
    `ct show <job-id>` (status, exit code, duration, `error`, artifacts,
    webhook delivery status). Quote the failed command and the last log lines.
 ```

@@ -488,20 +488,31 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(resp.read(), b"ok")
 
     def test_concurrent_jobs_keep_their_own_origin_main(self):
-        head = git(self.repo, "rev-parse", "HEAD")
-        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
-        base_one = git(self.repo, "commit-tree", tree, "-p", head, "-m", "base-one")
-        base_two = git(self.repo, "commit-tree", tree, "-p", head, "-m", "base-two")
+        # 提交必须包含基线，所以两个基线都取自 HEAD 的历史：base_one 是
+        # HEAD^，base_two 是 HEAD。
+        repo = self.root / "bases-repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.email", "bases@example.com")
+        git(repo, "config", "user.name", "bases")
+        for name in ("one", "two"):
+            (repo / f"{name}.txt").write_text(name + "\n", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", name)
+        base_one = git(repo, "rev-parse", "HEAD^")
+        base_two = git(repo, "rev-parse", "HEAD")
+        # 未提交的改动：任务的 sha 是快照提交，不会和 base_two 混在日志里。
+        (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
         command = ["bash", "-c",
                    "git rev-parse origin/main; git merge-base HEAD origin/main; sleep 2"]
 
         def submit(base: str, label: str) -> str:
-            git(self.repo, "update-ref", "refs/remotes/origin/main", base)
+            git(repo, "update-ref", "refs/remotes/origin/main", base)
             cli = subprocess.run(
                 [sys.executable, "-m", "calltable", "cli", "run",
                  "--config", str(self.config_path),
                  "--host", "testhost", "--project", "demo",
-                 "--repo", str(self.repo), "--detach", "--label", label,
+                 "--repo", str(repo), "--detach", "--label", label,
                  "--base-ref", "origin/main", "--", *command],
                 cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
                 timeout=120)
@@ -537,12 +548,39 @@ class EndToEndTests(unittest.TestCase):
             self.assertNotIn(base_one, log_two)
 
             # merge-base 必须和本地对同一快照提交算出来的一致
-            expected_one = git(self.repo, "merge-base", job_one["sha"], base_one)
-            expected_two = git(self.repo, "merge-base", job_two["sha"], base_two)
+            expected_one = git(repo, "merge-base", job_one["sha"], base_one)
+            expected_two = git(repo, "merge-base", job_two["sha"], base_two)
             self.assertIn(expected_one, log_one)
             self.assertIn(expected_two, log_two)
         finally:
-            git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+            git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+
+    def test_branch_without_origin_main_is_rejected(self):
+        repo = self.root / "behind-repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.email", "behind@example.com")
+        git(repo, "config", "user.name", "behind")
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "init")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        main = git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "main moved")
+        git(repo, "update-ref", "refs/remotes/origin/main", main)
+        before = len(self._api("/api/jobs")["jobs"])
+        cli = subprocess.run(
+            [sys.executable, "-m", "calltable", "cli", "run",
+             "--config", str(self.config_path),
+             "--host", "testhost", "--project", "demo",
+             "--repo", str(repo), "--detach", "--label", "behind",
+             "--", "bash", "-c", "echo should-not-run"],
+            cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
+            timeout=120)
+        self.assertEqual(cli.returncode, 2, cli.stdout + cli.stderr)
+        self.assertIn("verification rejected", cli.stderr)
+        self.assertIn("git fetch origin && git merge origin/main", cli.stderr)
+        self.assertNotIn("queued ", cli.stdout)
+        self.assertEqual(len(self._api("/api/jobs")["jobs"]), before)
 
     def test_project_names_are_submitted_verbatim(self):
         cli = subprocess.run(
