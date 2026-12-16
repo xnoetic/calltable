@@ -673,6 +673,129 @@ class HubTests(unittest.TestCase):
         self.assertEqual(gitops.keep_refs(mirror), [])
 
 
+class BaseCheckTests(unittest.TestCase):
+    """要验证的提交必须包含 origin/main，否则拒绝验收。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.config = make_config(self.root, hosts={
+            "h1": {"slots": {"heavy": 1, "light": 2}}})
+        self.config.raw["upstreams"] = {"up": "https://example.invalid/up.git"}
+        self.hub = Hub(self.config)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@e")
+        git(self.repo, "config", "user.name", "t")
+        self.old_main = self._commit("init")
+        git(self.repo, "checkout", "-qb", "feature")
+        self.feature = self._commit("feature")
+        git(self.repo, "checkout", "-q", "main")
+        self.new_main = self._commit("main moved on")
+        git(self.repo, "checkout", "-q", "feature")
+
+    def tearDown(self):
+        self.hub.close()
+        self.hub.store.close()
+        self.tmp.cleanup()
+
+    def _commit(self, message: str) -> str:
+        (self.repo / f"{message}.txt").write_text(message, encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def _upload(self, project: str, *shas: str) -> str:
+        path = self.hub.bundles / f"{project}-{len(shas)}.bundle"
+        tips = [(sha, "snapshots") for sha in shas]
+        gitops.create_bundle_multi(self.repo, tips, [], path)
+        return self.hub.register_bundle(project, path,
+                                        path.stat().st_size)["bundle_id"]
+
+    def _submit(self, project: str, sha: str, base_sha: str, bundle_id: str,
+                base_ref: str = "origin/main") -> dict:
+        return self.hub.create_job({
+            "project": project, "host": "h1", "cmd": ["true"], "sha": sha,
+            "base_ref": base_ref, "base_ref_sha": base_sha,
+            "bundle_id": bundle_id})
+
+    def test_branch_without_main_is_rejected_with_a_hint(self):
+        from calltable.hub import BaseNotMerged
+        bundle = self._upload("demo", self.feature, self.new_main)
+        with self.assertRaises(BaseNotMerged) as ctx:
+            self._submit("demo", self.feature, self.new_main, bundle)
+        payload = ctx.exception.payload()
+        self.assertEqual(payload["code"], "base_not_merged")
+        self.assertEqual(payload["base_ref_sha"], self.new_main)
+        self.assertIn("does not contain origin/main", payload["error"])
+        self.assertIn("git fetch origin && git merge origin/main",
+                      payload["error"])
+        self.assertIn("--no-base-ref", payload["error"])
+        self.assertEqual(self.hub.store.jobs(limit=10), [])
+
+    def test_branch_with_main_is_accepted(self):
+        bundle = self._upload("demo", self.feature)
+        job = self._submit("demo", self.feature, self.old_main, bundle)
+        self.assertEqual(job["base_ref_sha"], self.old_main)
+
+    def test_no_base_ref_skips_the_check(self):
+        bundle = self._upload("demo", self.feature, self.new_main)
+        job = self._submit("demo", self.feature, "", bundle, base_ref="")
+        self.assertEqual(job["sha"], self.feature)
+
+    def test_unknown_base_commit_is_not_judged(self):
+        bundle = self._upload("demo", self.feature)
+        job = self._submit("demo", self.feature, "f" * 40, bundle)
+        self.assertEqual(job["sha"], self.feature)
+
+    def test_stale_client_main_is_caught_by_the_upstream_fetch(self):
+        from calltable.hub import BaseNotMerged
+        bundle = self._upload("up", self.feature, self.new_main)
+        mirror = self.hub.mirror_for("up")
+        git(mirror, "update-ref", "refs/calltable/upstream/main", self.new_main)
+        with self.assertRaises(BaseNotMerged) as ctx:
+            self._submit("up", self.feature, self.old_main, bundle)
+        self.assertEqual(ctx.exception.base_sha, self.new_main)
+        self.assertIn("upstream main", str(ctx.exception))
+        # 别的基线（不是 origin/main）不拿上游 main 比。
+        job = self._submit("up", self.feature, self.old_main, bundle,
+                           base_ref="origin/release")
+        self.assertEqual(job["sha"], self.feature)
+
+    def test_http_rejection_is_409_with_code(self):
+        import urllib.error
+        import urllib.request
+        from calltable.hub import Handler, HubServer
+
+        bundle = self._upload("demo", self.feature, self.new_main)
+        server = HubServer(("127.0.0.1", 0), Handler)
+        server.hub = self.hub
+        import threading
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = json.dumps({
+                "project": "demo", "host": "h1", "cmd": ["true"],
+                "sha": self.feature, "base_ref": "origin/main",
+                "base_ref_sha": self.new_main, "bundle_id": bundle,
+                "client_version": __version__}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/api/jobs", data=body,
+                method="POST", headers={
+                    "Authorization": f"Bearer {self.config.token}",
+                    "Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(ctx.exception.code, 409)
+            payload = json.loads(ctx.exception.read())
+            self.assertEqual(payload["code"], "base_not_merged")
+            self.assertIn("verification rejected", payload["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class HubServerTests(unittest.TestCase):
     """hub 监听时不能做反向 DNS。
 

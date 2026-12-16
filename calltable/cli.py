@@ -195,6 +195,38 @@ def prepare_submission(repo: Path, base_ref: str | None = "origin/main",
     }
 
 
+def check_base_merged(repo: Path, sha: str, base_ref: str,
+                      base_ref_sha: str) -> tuple[str, str | None]:
+    """提交必须已经包含基线（默认 ``origin/main``），否则拒绝验收。
+
+    先用 ``git ls-remote`` 只读地问远端基线现在在哪（不改本地 ref）：本地的
+    ``origin/main`` 可能好几天没 fetch。远端连不上时退回本地 ref。返回
+    ``(要送给 hub 的基线 sha, 拒绝提示或 None)``。
+    """
+    if not base_ref or not base_ref_sha or not sha:
+        return base_ref_sha, None
+    fresh = base_ref_sha
+    target = gitops.split_remote_ref(repo, base_ref)
+    if target is not None:
+        remote, ref = target
+        remote_sha = gitops.ls_remote(repo, remote, ref)
+        if remote_sha is None:
+            print(f"note: could not reach {remote} to refresh {base_ref}; "
+                  f"checking against the local {base_ref} "
+                  f"{base_ref_sha[:12]}", file=sys.stderr)
+        elif remote_sha != base_ref_sha:
+            if gitops.rev_parse(repo, remote_sha) is None:
+                # 本地连这个提交都没有，分支自然不可能包含它。
+                return base_ref_sha, gitops.base_not_merged_message(
+                    sha, base_ref, remote_sha,
+                    where=f"current {ref} on {remote}; your local {base_ref} "
+                          f"{base_ref_sha[:12]} is out of date")
+            fresh = remote_sha
+    if gitops.is_ancestor(repo, fresh, sha) is False:
+        return fresh, gitops.base_not_merged_message(sha, base_ref, fresh)
+    return fresh, None
+
+
 def plan_bundle(repo: Path, sha: str, base_ref_sha: str,
                 hub_commits: set[str]) -> tuple[list[tuple[str, str]], list[str]] | None:
     """算出要上传哪些 tip、排除哪些已有提交；返回 None 表示 hub 已经全有。
@@ -302,6 +334,14 @@ def cmd_run(config: Config, args) -> int:
               f"submitting without it", file=sys.stderr)
         base_ref = ""
         submission["base_ref"] = ""
+
+    if base_ref:
+        fresh, problem = check_base_merged(repo, sha, base_ref,
+                                           submission["base_ref_sha"])
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
+        submission["base_ref_sha"] = fresh
 
     base = submission["base_ref_sha"] or None
     hub_commits = set(client.get_json(
@@ -1028,9 +1068,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="print the effective slot/locks/timeout and exit")
     run.add_argument("--timeout", help="e.g. 3h, 90m, 3600")
     run.add_argument("--base-ref", default="origin/main",
-                     help="baseline ref shipped into the checkout (default origin/main)")
+                     help="baseline ref shipped into the checkout (default "
+                          "origin/main); the submitted commit must already "
+                          "contain it, otherwise the job is rejected")
     run.add_argument("--no-base-ref", action="store_true",
-                     help="do not ship any baseline ref")
+                     help="do not ship any baseline ref (also skips the "
+                          "contains-baseline check)")
     run.add_argument("--yes", action="store_true",
                      help="upload even when the bundle is larger than 20MB")
     run.add_argument("--wait", action="store_true", help="stream logs and exit with job code")

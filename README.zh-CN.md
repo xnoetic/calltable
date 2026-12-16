@@ -369,6 +369,7 @@ ct run    给工作区做快照并提交任务
           --slot S --lock L（可重复） --no-lock
           --timeout 3h --label TEXT --agent NAME
           --base-ref origin/main | --no-base-ref
+            （提交必须包含基线，否则拒绝验收）
           --notify URL（可重复，0.3：带签名的 job.started/finished）
           --idempotency-key KEY（0.3：重试复用同一个号）
           --hold-while-alive [--hold-timeout 180s]（0.3：排队期间客户端
@@ -419,6 +420,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 
 * 提交者默认是 `<host>/<user>/<repo>@<branch>`；`--agent`（或 `CALLTABLE_AGENT`）单独存一份，方便区分不同会话。
 * `ct run` 只读你的工作区：它用临时的 `GIT_INDEX_FILE` 生成快照，`.git/index`、`HEAD` 和工作树都保持原样。
+* 提交的提交必须已经包含基线（默认 `origin/main`）。`ct run` 会只读地问一次远端 `main` 现在在哪（`git ls-remote`），hub 再用自己的镜像和 `upstreams` 拉到的上游 main 复核；分支没包含它就直接拒绝验收、不取号，退出码 `2`，提示里建议先 `git fetch origin && git merge origin/main` 再重新提交。接下来怎么做由会话自己决定；确实要验证一个不含 `main` 的提交时，用 `--no-base-ref` 跳过这项检查。
 * 任务会拿到 `CALLTABLE_JOB_ID`、`CALLTABLE_PROJECT`、`CALLTABLE_HOST`、`CALLTABLE_SHA`、`CALLTABLE_BASE_SHA`、`CALLTABLE_DIRTY`、`CALLTABLE_BASE_REF_SHA`、`CALLTABLE_SUBMITTER`，外加隔离的 `TMPDIR`/`TMP`/`TEMP` 和构建默认值（`MSBUILDDISABLENODEREUSE=1`，…）。
 * 项目只有一个 profile 时（或者只有一个 profile 的主机名包含 `--platform` 关键字时），可以省略 `--host`。
 * 仓库里有 [`.calltable.json`](#仓库声明calltablejson) 时，`--project` 和 `--host` 都可以省略，`ct run verify` 直接跑声明里的命名任务。

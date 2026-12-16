@@ -357,3 +357,74 @@ def set_base_ref(checkout: str | Path, base_ref: str, sha: str) -> str:
         except GitError:
             pass
     return ref
+
+
+def is_ancestor(repo: str | Path, ancestor: str, descendant: str) -> bool | None:
+    """``ancestor`` 是否包含在 ``descendant`` 的历史里（自身也算）。
+
+    返回 None 表示判断不了（缺对象等）。
+    """
+    proc = git(["-C", str(repo), "merge-base", "--is-ancestor",
+                ancestor, descendant], check=False, timeout=120)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    return None
+
+
+def split_remote_ref(repo: str | Path, base_ref: str) -> tuple[str, str] | None:
+    """``origin/main`` → ``("origin", "refs/heads/main")``；不是远端跟踪分支返回 None。"""
+    ref = remote_ref_name(base_ref)
+    if not ref.startswith("refs/remotes/"):
+        return None
+    remote, _, branch = ref[len("refs/remotes/"):].partition("/")
+    if not remote or not branch or branch == "HEAD":
+        return None
+    remotes = git(["-C", str(repo), "remote"], check=False).stdout.split()
+    if remote not in remotes:
+        return None
+    return remote, "refs/heads/" + branch
+
+
+def ls_remote(repo: str | Path, remote: str, ref: str,
+              timeout: float = 20.0) -> str | None:
+    """远端 ``ref`` 现在指向的 sha（只读，不改本地 ref）；连不上返回 None。"""
+    try:
+        proc = git(["-C", str(repo), "ls-remote", "--exit-code", remote, ref],
+                   check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        sha, _, name = line.partition("\t")
+        if name.strip() == ref and len(sha.strip()) == 40:
+            return sha.strip()
+    return None
+
+
+def base_not_merged_message(sha: str, base_ref: str, base_sha: str,
+                            where: str = "") -> str:
+    """任务提交不包含基线时给提交方（通常是 agent 会话）的提示。
+
+    客户端和 hub 用同一段文字，老客户端也能原样打印出来。
+    """
+    if base_ref.startswith("refs/remotes/"):
+        base_ref = base_ref[len("refs/remotes/"):]
+    remote = ("origin" if base_ref.startswith("refs/") or "/" not in base_ref
+              else base_ref.split("/", 1)[0])
+    source = f" ({where})" if where else ""
+    return (
+        f"verification rejected: commit {sha[:12]} does not contain "
+        f"{base_ref} {base_sha[:12]}{source}. Calltable only verifies branches "
+        f"that already include the latest {base_ref}, so the result reflects "
+        f"what would land.\n"
+        f"  Recommended: merge {base_ref} into your branch and resubmit "
+        f"the same ct run command:\n"
+        f"    git fetch {remote} && git merge {base_ref}\n"
+        f"  (commit or stash uncommitted changes first; resolve any conflicts "
+        f"and run the related tests before resubmitting)\n"
+        f"  If this run deliberately verifies a commit without {base_ref} "
+        f"(for example a release branch or an old commit), resubmit with "
+        f"--no-base-ref.")

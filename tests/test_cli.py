@@ -295,6 +295,73 @@ class SubmissionPlanTests(unittest.TestCase):
         plan = cli.prepare_submission(self.repo, "origin/nope")
         self.assertEqual(plan["base_ref_sha"], "")
 
+    def test_base_check_accepts_a_commit_that_contains_main(self):
+        (self.repo / "b.txt").write_text("b", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "feature")
+        sha = git(self.repo, "rev-parse", "HEAD")
+        fresh, problem = cli.check_base_merged(self.repo, sha, "origin/main",
+                                               self.head)
+        self.assertIsNone(problem)
+        self.assertEqual(fresh, self.head)
+
+    def test_base_check_rejects_a_branch_without_main(self):
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        main = git(self.repo, "commit-tree", tree, "-p", self.head, "-m", "main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", main)
+        fresh, problem = cli.check_base_merged(self.repo, self.head,
+                                               "origin/main", main)
+        self.assertEqual(fresh, main)
+        self.assertIn("does not contain origin/main", problem)
+        self.assertIn("git merge origin/main", problem)
+
+    def _remote(self) -> Path:
+        remote = Path(self.tmp.name) / "remote.git"
+        git(Path(self.tmp.name), "init", "-q", "--bare", str(remote))
+        git(self.repo, "remote", "add", "origin", str(remote))
+        git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+        return remote
+
+    def test_base_check_asks_the_remote_when_local_main_is_stale(self):
+        remote = self._remote()
+        other = Path(self.tmp.name) / "other"
+        git(Path(self.tmp.name), "clone", "-q", "-b", "main", str(remote),
+            str(other))
+        git(other, "config", "user.email", "o@e")
+        git(other, "config", "user.name", "o")
+        (other / "c.txt").write_text("c", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "someone else landed")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        moved = git(other, "rev-parse", "HEAD")
+        # 本地 origin/main 还指着旧提交，本地也没有远端的新提交。
+        fresh, problem = cli.check_base_merged(self.repo, self.head,
+                                               "origin/main", self.head)
+        self.assertIn(moved[:12], problem)
+        self.assertIn("out of date", problem)
+        self.assertIn("git fetch origin && git merge origin/main", problem)
+
+    def test_base_check_ships_the_fresher_remote_main(self):
+        self._remote()
+        (self.repo / "b.txt").write_text("b", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "landed")
+        landed = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        fresh, problem = cli.check_base_merged(self.repo, landed,
+                                               "origin/main", self.head)
+        self.assertIsNone(problem)
+        self.assertEqual(fresh, landed)
+
+    def test_base_check_falls_back_when_the_remote_is_unreachable(self):
+        git(self.repo, "remote", "add", "origin",
+            str(Path(self.tmp.name) / "missing.git"))
+        fresh, problem = cli.check_base_merged(self.repo, self.head,
+                                               "origin/main", self.head)
+        self.assertIsNone(problem)
+        self.assertEqual(fresh, self.head)
+
     def test_plan_bundle_carries_missing_base(self):
         base = self.head
         other = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", base,
