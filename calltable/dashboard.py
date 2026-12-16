@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parent / "dashboard_assets"
@@ -25,21 +26,27 @@ def _safe_json(value: str) -> str:
     return json.dumps(value).replace("<", "\\u003c")
 
 
-def _assemble(template: str) -> str:
-    out = template
-    for placeholder, name in _PARTS:
-        out = out.replace(placeholder, _read(name))
-    return out
+_PLACEHOLDER = re.compile(
+    "|".join(re.escape(mark) for mark, _ in _PARTS) + "|__TOKEN__|__BESZEL__")
 
 
-PAGE = _assemble(_read("index.html"))
+def _assemble(params: dict[str, str] | None = None) -> str:
+    """一遍扫描把骨架里的占位符换掉；没给值的占位符原样留着。
+
+    换进去的内容不会再被扫第二遍：token 或监控地址里就算恰好带着占位符文本，
+    也只是原样留在 JSON 字符串里，不会再被展开成一份 CSS / JS。
+    """
+    values = {mark: _read(name) for mark, name in _PARTS}
+    values.update(params or {})
+    return _PLACEHOLDER.sub(
+        lambda match: values.get(match.group(0), match.group(0)),
+        _read("index.html"))
+
+
+# 样式和脚本已内联、启动参数占位符（__TOKEN__ / __BESZEL__）还在的整页。
+PAGE = _assemble()
 
 
 def render_page(token: str, beszel_url: str = "") -> str:
-    """先在骨架中替换启动参数，再内联 CSS 与 JS，避免 token 内容误伤脚本正文。"""
-    shell = (
-        _read("index.html")
-        .replace("__TOKEN__", _safe_json(token))
-        .replace("__BESZEL__", _safe_json(beszel_url or ""))
-    )
-    return _assemble(shell)
+    return _assemble({"__TOKEN__": _safe_json(token),
+                      "__BESZEL__": _safe_json(beszel_url or "")})

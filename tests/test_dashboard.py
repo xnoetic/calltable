@@ -47,6 +47,33 @@ class DashboardPageTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)", page)
         self.assertIn(r"x\u003c/script>", page)
 
+    def test_beszel_url_cannot_break_out_of_script(self):
+        page = render_page("tok", 'https://b.example/</script><script>alert(2)</script>')
+        self.assertEqual(page.count("</script>"), 3)
+        self.assertNotIn("<script>alert(2)", page)
+
+    def test_placeholder_text_inside_a_value_is_not_expanded(self):
+        # token 和监控地址来自配置，里面的占位符文本只能原样进 JSON 字符串：
+        # 不能把 CSS / JS 再内联一份，也不能把另一个启动参数填进去。
+        script = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        style = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        page = render_page("a/*__DASHBOARD_JS__*/b__BESZEL__c",
+                           "https://b.example/__TOKEN__/*__DASHBOARD_CSS__*/")
+        self.assertEqual(page.count(script), 1)
+        self.assertEqual(page.count(style), 1)
+        self.assertIn('token: "a/*__DASHBOARD_JS__*/b__BESZEL__c"', page)
+        self.assertIn(
+            'beszel: "https://b.example/__TOKEN__/*__DASHBOARD_CSS__*/"', page)
+
+    def test_page_constant_keeps_the_boot_placeholders(self):
+        self.assertIn("token: __TOKEN__, beszel: __BESZEL__", PAGE)
+        self.assertNotIn("/*__DASHBOARD_JS__*/", PAGE)
+        self.assertNotIn("/*__DASHBOARD_CSS__*/", PAGE)
+        self.assertEqual(
+            render_page("tok", "https://b.example"),
+            PAGE.replace("__TOKEN__", '"tok"')
+                .replace("__BESZEL__", '"https://b.example"'))
+
     def test_page_loads_nothing_from_other_origins(self):
         page = render_page("")
         urls = set(re.findall(r"""https?://[^\s'"<>)]+""", page))
@@ -80,6 +107,147 @@ class DashboardPageTests(unittest.TestCase):
         proc = subprocess.run([shutil.which("node"), "--check", str(ASSETS / "dashboard.js")],
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+def _js_block(source: str, head: str) -> str:
+    """取出以 ``head`` 开头的那一段（函数或对象字面量），到配对的右花括号为止。"""
+    start = source.index(head)
+    depth = 0
+    for index in range(source.index("{", start), len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    raise AssertionError(f"unbalanced block: {head}")
+
+
+_DETAIL_HARNESS = r"""
+const requests = [];
+const pending = [];
+function api(path) {
+  requests.push(path);
+  return new Promise(function (resolve) { pending.push(resolve); });
+}
+function reply(index, body, next) {
+  // 该发的请求没发出去时不在这里崩：让后面的断言去说清楚少了哪一个。
+  if (!pending[index]) return;
+  pending[index]({
+    json: function () { return Promise.resolve(body); },
+    text: function () { return Promise.resolve(body); },
+    headers: { get: function () { return next === undefined ? null : String(next); } },
+  });
+}
+function flush() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+const app = { openJobId: null, lastState: null };
+const location = { hash: '' };
+const history = { replaceState: function () {} };
+let drawerNode = null;
+function $() { return null; }
+function findKnownJob(id) { return { id: id, status: 'succeeded' }; }
+function ensureDrawerElement() { return {}; }
+function requestAnimationFrame() {}
+function patchQueue() {}
+function patchJobs() {}
+function mountPinnedIfNeeded() {}
+function patchDrawerContent() {}
+function renderChart() {}
+function renderMissingPinned() {}
+function setText() {}
+function fmtBytes(size) { return String(size); }
+/*__BLOCKS__*/
+(async function () {
+  const out = {};
+  // 一：上一个任务的详情还没回来，就点开另一个已结束的任务。
+  openJob('job-a');
+  openJob('job-b');
+  out.onSwitch = requests.slice();
+  reply(0, { id: 'job-a', status: 'running' });
+  await flush();
+  out.afterLateAnswer = requests.slice();
+  out.shownAfterLateAnswer = detail.job && detail.job.id;
+  reply(1, { id: 'job-b', status: 'succeeded' });
+  await flush();
+  out.afterOwnAnswer = requests.slice();
+
+  // 二：日志那一份还在路上，下一轮刷新又到了。
+  closeJob();
+  requests.length = 0;
+  pending.length = 0;
+  openJob('job-c');
+  reply(0, { id: 'job-c', status: 'running' });
+  await flush();
+  reply(2, { samples: [] });
+  await flush();
+  refreshDetail(false);
+  reply(3, { id: 'job-c', status: 'running' });
+  await flush();
+  out.logRequests = requests.filter(function (path) { return path.indexOf('/logs') >= 0; });
+  reply(1, 'hello\n', 6);
+  await flush();
+  out.logText = detail.logText;
+  out.logOffset = detail.logOffset;
+
+  // 三：地址里的任务号解不出来。
+  closeJob();
+  location.hash = '#/job/%';
+  out.badHashThrew = false;
+  try { applyHash(); } catch (err) { out.badHashThrew = true; }
+  out.badHashOpened = app.openJobId;
+  location.hash = '#/job/job%2Dd';
+  applyHash();
+  out.goodHashOpened = app.openJobId;
+  console.log(JSON.stringify(out));
+})().catch(function (err) { console.error(err); process.exit(1); });
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node 不在 PATH 上")
+class DashboardDetailBehaviourTests(unittest.TestCase):
+    """用 node 直接跑页面脚本里管任务详情的几个函数（接口和 DOM 用桩顶替）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        blocks = [_js_block(source, "const detail = {") + ";"]
+        blocks += [_js_block(source, f"function {name}(") for name in (
+            "loadLogs", "refreshDetail", "openJob", "closeJob", "applyHash")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "harness.js"
+            script.write_text(
+                _DETAIL_HARNESS.replace("/*__BLOCKS__*/", "\n".join(blocks)),
+                encoding="utf-8")
+            proc = subprocess.run([shutil.which("node"), str(script)],
+                                  capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        cls.out = json.loads(proc.stdout)
+
+    def test_switching_jobs_does_not_wait_for_the_previous_request(self):
+        # 已结束的任务不在 3 秒轮询里：这一次被跳过，它的详情、日志就再也不会拉。
+        self.assertEqual(self.out["onSwitch"],
+                         ["/api/jobs/job-a", "/api/jobs/job-b"])
+        self.assertEqual(self.out["afterOwnAnswer"][2:], [
+            "/api/jobs/job-b/logs?offset=0", "/api/jobs/job-b/samples"])
+
+    def test_late_answer_for_the_previous_job_is_dropped(self):
+        self.assertEqual(self.out["afterLateAnswer"],
+                         ["/api/jobs/job-a", "/api/jobs/job-b"])
+        self.assertEqual(self.out["shownAfterLateAnswer"], "job-b")
+
+    def test_log_chunk_is_not_requested_twice_while_in_flight(self):
+        # 两份并发请求带同一个 offset，回来会把同一段日志追加两遍。
+        self.assertEqual(self.out["logRequests"],
+                         ["/api/jobs/job-c/logs?offset=0"])
+        self.assertEqual(self.out["logText"], "hello\n")
+        self.assertEqual(self.out["logOffset"], 6)
+
+    def test_undecodable_job_hash_is_ignored(self):
+        # applyHash 在 boot() 里先于第一次拉状态执行，抛出去页面就停在骨架屏。
+        self.assertFalse(self.out["badHashThrew"])
+        self.assertIsNone(self.out["badHashOpened"])
+        self.assertEqual(self.out["goodHashOpened"], "job-d")
 
 
 class DashboardRouteTests(unittest.TestCase):

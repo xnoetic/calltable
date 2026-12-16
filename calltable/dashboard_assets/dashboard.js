@@ -30,7 +30,10 @@
 
   const detail = {
     id: null,
-    busy: false,
+    // 面板每换一个任务或关闭就加一；在途请求凭它认出自己是不是已经过期。
+    gen: 0,
+    busyGen: -1,
+    logGen: -1,
     follow: true,
     logOffset: 0,
     logText: '',
@@ -809,6 +812,8 @@
     if (!dlg || !hostName) return;
     app.openHostModal = hostName;
     renderHostModal(hostName);
+    // 主机已不在状态里：renderHostModal 关掉了弹窗，别带着上一台的内容再打开。
+    if (app.openHostModal !== hostName) return;
     if (!dlg.open) {
       if (typeof dlg.showModal === 'function') dlg.showModal();
       else dlg.setAttribute('open', '');
@@ -1552,11 +1557,16 @@
   }
 
   function loadLogs(jobId) {
+    // 同一个面板同一时刻只拉一份日志：两份并发请求带的是同一个 offset，
+    // 回来会把同一段追加两遍。
+    const gen = detail.gen;
+    if (detail.logGen === gen) return Promise.resolve();
+    detail.logGen = gen;
     return api('/api/jobs/' + encodeURIComponent(jobId) + '/logs?offset=' + detail.logOffset)
       .then(function (r) {
         const next = r.headers.get('X-Calltable-Next');
         return r.text().then(function (text) {
-          if (jobId !== app.openJobId) return;
+          if (gen !== detail.gen) return;
           if (text) {
             detail.logText += text;
             if (detail.logText.length > 200000) detail.logText = detail.logText.slice(-200000);
@@ -1573,17 +1583,21 @@
           }
           if (next) detail.logOffset = parseInt(next, 10);
         });
-      }).catch(function () {});
+      }).catch(function () {})
+      .then(function () { if (detail.logGen === gen) detail.logGen = -1; });
   }
 
   function refreshDetail(forceLog) {
     const jobId = app.openJobId;
-    if (!jobId || detail.busy) return;
-    detail.busy = true;
+    // 只挡同一个面板的重入。上一个任务的请求还没回来时点开另一个任务，
+    // 这一次不能跳过：已结束的任务不在轮询里，跳过就再也不会拉它的详情和日志。
+    const gen = detail.gen;
+    if (!jobId || detail.busyGen === gen) return;
+    detail.busyGen = gen;
     api('/api/jobs/' + encodeURIComponent(jobId))
       .then(function (r) { return r.json(); })
       .then(function (job) {
-        if (jobId !== app.openJobId) return;
+        if (gen !== detail.gen) return;
         detail.missing = false;
         detail.job = job;
         const el = ensureDrawerElement(job);
@@ -1593,19 +1607,19 @@
         return api('/api/jobs/' + encodeURIComponent(job.id) + '/samples')
           .then(function (r) { return r.json(); })
           .then(function (payload) {
-            if (jobId !== app.openJobId) return;
+            if (gen !== detail.gen) return;
             detail.samples = (payload.samples || payload || []).filter(function (s) { return s && s.ts != null; });
             if (drawerNode) renderChart(drawerNode);
           });
       })
       .catch(function (err) {
         const msg = String(err && err.message || '');
-        if (msg.indexOf('404') === 0 && jobId === app.openJobId) {
+        if (msg.indexOf('404') === 0 && gen === detail.gen) {
           detail.missing = true;
           renderMissingPinned(jobId);
         }
       })
-      .then(function () { detail.busy = false; });
+      .then(function () { if (detail.busyGen === gen) detail.busyGen = -1; });
   }
 
   function renderMissingPinned(jobId) {
@@ -1666,6 +1680,7 @@
 
     if (app.openJobId !== jobId) {
       app.openJobId = jobId;
+      detail.gen += 1;
       detail.id = jobId;
       detail.job = findKnownJob(jobId);
       detail.missing = false;
@@ -1706,6 +1721,7 @@
 
   function closeJob(fromHash) {
     app.openJobId = null;
+    detail.gen += 1;
     detail.id = null;
     detail.job = null;
     detail.missing = false;
@@ -1791,8 +1807,14 @@
   function applyHash() {
     const hash = location.hash || '';
     const m = hash.match(/^#\/job\/(.+)$/);
+    let jobId = '';
     if (m) {
-      openJob(decodeURIComponent(m[1]), { fromHash: true, scroll: true });
+      // 手改或被截断的地址（#/job/%）解码会抛 URIError；这里在 boot() 里先于
+      // 第一次拉状态执行，抛出去页面就一直停在骨架屏。当作没指定任务。
+      try { jobId = decodeURIComponent(m[1]); } catch (e) { jobId = ''; }
+    }
+    if (jobId) {
+      openJob(jobId, { fromHash: true, scroll: true });
     } else if (app.openJobId) {
       closeJob(true);
     }
