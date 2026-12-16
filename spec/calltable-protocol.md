@@ -116,7 +116,9 @@ plus `finish_accepted` and `finish_reason`:
   deadline, not `error`.
 * `conflict` — the job is already terminal with a different result: a late
   report from an execution nobody waits for any more. Nothing changes; the body
-  still returns the recorded state, so the reporter can see what won.
+  still returns the recorded state, so the reporter can see what won. The hub
+  logs one line with both results (`late finish for <id> ignored: recorded …,
+  reported …`), and so does the reporting executor.
 
 Everything the hub refuses is a `4xx` carrying `finish_rejected: true` and the
 same `finish_reason` vocabulary:
@@ -508,6 +510,19 @@ makes ticket taking safe to retry.
 `hold_seconds / 3`, also while it is retrying a failing hub); a detached agent
 that never runs `ct wait` therefore does not block the queue forever. The
 feature is off by default and does not affect running jobs.
+
+A hub restart restarts the hold clock of every queued ticket (`last_hold` is
+set to the start time): heartbeats cannot arrive while the hub is down, so an
+outage longer than `hold_seconds` must not cancel tickets whose clients are
+still retrying. A ticket nobody comes back for expires one hold period after
+the hub has started; every restart restarts that clock, so a hub that keeps
+restarting faster than `hold_seconds` does not expire holds until it stays up.
+
+Jobs the hub settles itself (a reaped job, an expired hold, a job cancelled
+while queued) get the failure retention (`retention_failure_seconds`) as their
+cleanup deadline, like a failed job reported by an executor; on start the hub
+gives older terminal jobs without a deadline one computed from their finish
+time.
 
 ### Provider hosts: `POST /api/exec/jobs/<id>/attach` (Cloud Run)
 

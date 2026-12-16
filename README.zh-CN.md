@@ -405,7 +405,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 
 ### 排队心跳 (0.3)
 
-`ct run --hold-while-alive` 要求号在排队期间持续收到心跳。`ct wait` 会自动发；agent 会话被丢下不管，心跳就停了，hub 会取消这个排队中的号（退出码 `-2`，原因写在 `error` 里），而不是让它像幽灵一样一直占着队。hub 短暂不可用时客户端仍在重试，也就仍在发心跳，短暂的停机不会丢掉这个号。默认关闭；运行中的任务不会因为这个机制被回收。
+`ct run --hold-while-alive` 要求号在排队期间持续收到心跳。`ct wait` 会自动发；agent 会话被丢下不管，心跳就停了，hub 会取消这个排队中的号（退出码 `-2`，原因写在 `error` 里），而不是让它像幽灵一样一直占着队。hub 短暂不可用时客户端仍在重试，也就仍在发心跳；hub 重启后，排队中的号从重启那一刻重新计时，停机不会丢掉这个号。默认关闭；运行中的任务不会因为这个机制被回收。
 
 ## 给 AI agent 用
 
@@ -443,7 +443,7 @@ hub 和执行器共用一个 JSON 文件（`config.example.json` 是完整的起
 | `hosts.<name>.resource_defaults` | 结构相同，只对在这台主机上运行的任务生效；按槽位、按键覆盖 hub 级档位（规则和 profile 本槽位的 `memory_max` 仍然优先） |
 | `max_jobs` | 执行器：同时最多跑几个任务（默认 2），会报告给 hub |
 | `min_free_gb`、`runs_max_gb` | 认领新任务前检查的磁盘水位 |
-| `retention_*`、`log_cap_bytes`、`keep_ref_days` | 保留期限和硬上限 |
+| `retention_*`、`log_cap_bytes`、`keep_ref_days` | 保留期限和硬上限；hub 自己结算的任务（被回收、hold 过期、排队中取消）按 `retention_failure_seconds` |
 | `upstreams`、`upstream_interval` | 可选：由 hub 只读拉取上游 |
 | `owner_tailnet` | 可选：只用来启用 `ct doctor` 的 tailnet 分支 |
 | `machines` | 客户端，可选：本机登记的验证机，`{name: {ssh, platform, purpose}}`；排队不用它，由 `ct config show --json` 输出 |

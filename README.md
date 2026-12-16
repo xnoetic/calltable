@@ -650,8 +650,9 @@ spec §8.
 wait` sends them automatically; an abandoned agent session stops sending them
 and the hub cancels the queued ticket (exit code `-2`, reason in `error`)
 instead of leaving a ghost in line. Heartbeats continue while the client is
-retrying a hub that is down, so a short outage does not cost the ticket. Off by
-default; running jobs are never reaped by the hold.
+retrying a hub that is down, and a restarted hub restarts the hold clock of the
+tickets in its queue, so an outage does not cost the ticket. Off by default;
+running jobs are never reaped by the hold.
 
 ## For AI agents
 
@@ -706,7 +707,7 @@ complete starting point). Keys include:
 | `hosts.<name>.resource_defaults` | same shape, for jobs that run on that host; merged per slot and key over the hub-wide tiers (rule and profile own-slot `memory_max` still win) |
 | `max_jobs` | executor: how many jobs it runs at once (default 2); reported to the hub |
 | `min_free_gb`, `runs_max_gb` | disk watermarks before claiming new jobs |
-| `retention_*`, `log_cap_bytes`, `keep_ref_days` | retention and hard caps |
+| `retention_*`, `log_cap_bytes`, `keep_ref_days` | retention and hard caps; jobs the hub settles itself (reaped, hold expired, cancelled while queued) follow `retention_failure_seconds` |
 | `upstreams`, `upstream_interval` | optional read-only upstream fetch by the hub |
 | `owner_tailnet` | optional: only enables the tailnet branch of `ct doctor` |
 | `machines` | client, optional: verification machines registered on this computer, `{name: {ssh, platform, purpose}}`; not used for scheduling, reported by `ct config show --json` |

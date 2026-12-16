@@ -348,6 +348,11 @@ class Store:
         #: provider 注入：主机名 → 冷却截止时间。冷却中的主机在 claim 里按
         #: 「不可用」处理（与 drain 相同），组任务交给其余成员。
         self.host_cooldowns: dict[str, float] = {}
+        #: hub 注入：成功 / 其余终态的保留秒数。任务由 hub 自己结算（心跳对账、
+        #: 主机失联、hold 过期、排队中取消）时没有执行器上报来带清理时间，按这
+        #: 两个数补上；None 表示不补（单独使用 Store 时的旧行为）。
+        self.retention_success: float | None = None
+        self.retention_failure: float | None = None
         #: hub 注入：``(project, member, job_profile) -> bool``。组任务的成员
         #: 返回 False 时按「不可用」跳过（没有自己的 profile 却要借用别的主机的
         #: profile），任务留给其余成员。None 表示不过滤。
@@ -386,6 +391,50 @@ class Store:
             cursor = self.conn.execute(
                 "UPDATE jobs SET needs_reconcile=1 WHERE status='running'")
             return cursor.rowcount
+
+    def grant_hold_grace(self) -> int:
+        """hub 重启：排队中带 hold 的号从现在起重新计时，返回受影响的任务数。
+
+        hub 停着的时候客户端的排队心跳送不进来，``last_hold`` 停在停机之前。
+        不重新计时的话，恢复后的第一轮巡检（:meth:`reap_queue_holds`）会把停机
+        时间超过 hold 的号全部按「没人要」取消——而客户端其实一直在重试。
+        真没人要的号多活一个 hold 周期，之后照常过期。
+        """
+        now_ts = now()
+        with self.lock:
+            cursor = self.conn.execute(
+                "UPDATE jobs SET last_hold=? WHERE status='queued' "
+                "AND hold_seconds>0 AND COALESCE(last_hold, created)<?",
+                (now_ts, now_ts))
+            return cursor.rowcount
+
+    def backfill_cleanup(self) -> int:
+        """给已经终结、却没有清理时间的任务补上（按完成时间 + 保留期）。
+
+        以前 hub 自己结算的任务不带清理时间，janitor 永远不清它们的日志、产物
+        和 bundle。hub 启动时调一次，把旧库里的这些行纳入正常的保留期；没注入
+        保留期（``retention_*`` 为 None）时什么都不做。返回补了多少行。
+        """
+        updated = 0
+        with self.lock:
+            for retention, clause in (
+                    (self.retention_success, "status='succeeded'"),
+                    (self.retention_failure,
+                     "status IN ('failed','cancelled','timeout','error')")):
+                if retention is None:
+                    continue
+                cursor = self.conn.execute(
+                    "UPDATE jobs SET cleanup_at=COALESCE(finished, created)+? "
+                    f"WHERE cleanup_at IS NULL AND purged=0 AND {clause}",
+                    (float(retention),))
+                updated += cursor.rowcount
+        return updated
+
+    def _default_cleanup_at(self, status: str) -> float | None:
+        """没有调用方给清理时间时用的默认值（见 ``retention_*``）。"""
+        retention = (self.retention_success if status == "succeeded"
+                     else self.retention_failure)
+        return None if retention is None else now() + float(retention)
 
     # ------------------------------------------------------------ host
     def seed_host(self, name: str, slots: dict, labels: list, note: str = "") -> None:
@@ -1062,9 +1111,12 @@ class Store:
                     self.conn.execute("COMMIT")
                     return None
                 if job["status"] == QUEUED:
+                    # 排队中直接取消：没有执行器会来上报，清理时间在这里定。
                     self.conn.execute(
                         "UPDATE jobs SET status='cancelled', cancel_requested=1, "
-                        "finished=?, exit_code=-2 WHERE id=?", (now(), job_id))
+                        "finished=?, exit_code=-2, "
+                        "cleanup_at=COALESCE(cleanup_at, ?) WHERE id=?",
+                        (now(), self._default_cleanup_at("cancelled"), job_id))
                     self._emit_locked(job_id, "job.finished")
                 elif job["status"] == RUNNING:
                     self.conn.execute(
@@ -1398,10 +1450,13 @@ class Store:
             status, exit_code, error = cancel_precedence(status, exit_code, error)
         if status != "succeeded" and failure_cleanup_at is not None:
             cleanup_at = failure_cleanup_at
+        # 调用方没给清理时间（hub 自己结算：心跳对账、主机失联、hold 过期）且
+        # 任务本来也没有时，按保留期补一个；否则这条任务永远不会被 janitor 清理。
         self.conn.execute(
             "UPDATE jobs SET status=?, exit_code=?, finished=?, error=?, "
-            "cleanup_at=COALESCE(?, cleanup_at), needs_reconcile=0 WHERE id=?",
-            (status, exit_code, now(), error, cleanup_at, job_id))
+            "cleanup_at=COALESCE(?, cleanup_at, ?), needs_reconcile=0 WHERE id=?",
+            (status, exit_code, now(), error, cleanup_at,
+             self._default_cleanup_at(status), job_id))
         # 已终结的任务重复上报（执行器重放）不再发第二次事件。
         if previous is not None and previous["status"] not in TERMINAL:
             self._emit_locked(job_id, "job.finished")

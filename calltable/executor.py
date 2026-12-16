@@ -131,6 +131,29 @@ def _finish_rejected(exc: HubError) -> bool:
             and bool(payload) and payload.get("finish_rejected") is True)
 
 
+def _result_text(result: dict) -> str:
+    """``succeeded (exit 0)`` 这样的一小段，写日志用；没有退出码写 ``exit -``。"""
+    code = result.get("exit_code")
+    return f"{result.get('status')} (exit {'-' if code is None else code})"
+
+
+def _note_kept_result(job_id: str, outcome: dict, response) -> None:
+    """hub 收到了这份终态却没有采用（它已经自己结算过这条任务）：留一行日志。
+
+    只有 ``finish_reason == "conflict"`` 才说：``duplicate`` 是重试 / 重放的
+    正常结果。没有这些字段的 hub（旧版本）什么都不打。
+    """
+    if not isinstance(response, dict) or response.get("finish_accepted") is not False:
+        return
+    if response.get("finish_reason") != "conflict":
+        return
+    recorded = " ".join(str(response.get("error") or "").split())[:200]
+    print(f"[exec] hub kept its own result for {job_id}: recorded "
+          f"{_result_text(response)}{': ' + recorded if recorded else ''}; "
+          f"this executor reported {_result_text(outcome)}",
+          file=sys.stderr, flush=True)
+
+
 def _artifact_regex(pattern: str) -> re.Pattern[str]:
     """把产物 glob 转成正则（``**`` 跨目录，``**/`` 可匹配零层）。
 
@@ -1022,18 +1045,25 @@ class Executor:
         try:
             try:
                 if timeout is None:
-                    self.client.post_json(
+                    response = self.client.post_json(
                         f"/api/exec/jobs/{job_id}/finish", outcome)
                 else:
-                    self.client.post_json(
+                    response = self.client.post_json(
                         f"/api/exec/jobs/{job_id}/finish", outcome,
                         timeout=timeout)
             except HubError as exc:
                 if _finish_rejected(exc):
                     # hub 明确拒收（响应带 finish_rejected）：重试没有别的结果。
+                    # 结果就此丢掉，所以留一行说明是谁、为什么。
+                    print(f"[exec] hub refused the result for {job_id} "
+                          f"({exc.payload.get('finish_reason') or exc.status}): "
+                          f"{exc.payload.get('error') or exc}; reported "
+                          f"{_result_text(outcome)}; dropped",
+                          file=sys.stderr, flush=True)
                     self._settle(job_id)
                     return "settled"
                 raise
+            _note_kept_result(job_id, outcome, response)
             self._settle(job_id)
             return "reported"
         finally:

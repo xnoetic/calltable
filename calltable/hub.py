@@ -28,9 +28,9 @@ from . import RULES_CLIENT_VERSION, __version__, gitops
 from .config import Config
 from .dashboard import render_page
 from .hall import render_page as render_hall
-from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_NOT_RUNNING,
-                 FINISH_OTHER_OWNER, FINISH_RECORDED, FINISH_UNKNOWN, QUEUED,
-                 TERMINAL, IdempotencyConflict, Store)
+from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
+                 FINISH_NOT_RUNNING, FINISH_OTHER_OWNER, FINISH_RECORDED,
+                 FINISH_UNKNOWN, QUEUED, TERMINAL, IdempotencyConflict, Store)
 from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
 from .util import (MAX_ARTIFACT_PATTERNS, artifact_pattern_problem, iso,
@@ -77,6 +77,14 @@ class Hub:
                                    if config.webhook_secret else [])
         self.store.dashboard_base_url = config.public_url
         self.store.idempotency_window = config.idempotency_window_seconds
+        # hub 自己结算的任务（对账回收、hold 过期、排队中取消）按这两个保留期
+        # 定清理时间；旧库里没有清理时间的终态任务在这里补上。
+        self.store.retention_success = config.retention_success
+        self.store.retention_failure = config.retention_failure
+        backfilled = self.store.backfill_cleanup()
+        if backfilled:
+            print(f"[hub] {backfilled} finished job(s) had no cleanup time; "
+                  "they now follow the retention settings", flush=True)
         self.profiles = load_profiles(config.profiles_dir)
         self.store.member_filter = self.member_can_run
         self.upload_slots = threading.BoundedSemaphore(UPLOAD_SLOTS)
@@ -108,6 +116,8 @@ class Hub:
                            "one its project has a profile for")
         # hub 重启：遗留 running 任务进入「待对账」，由心跳或超时回收。
         self.store.mark_running_for_reconcile()
+        # 排队中带 hold 的号从现在起重新计时：停机期间心跳送不进来。
+        self.store.grant_hold_grace()
         # 按需拉起的 provider 主机（Cloud Run）。没有配置就完全不加载。
         self.cloudrun = None
         if any(spec.provider == "cloudrun" for spec in config.hosts.values()):
@@ -1335,6 +1345,20 @@ class Handler(BaseHTTPRequestHandler):
                       else "job is not held by this executor; "
                            "the result is not recorded")
             return self._finish_rejection(409, outcome, reason)
+        if outcome == FINISH_CONFLICT:
+            # 迟到的结果不改任务（见上），但要留下痕迹：库里记的是什么、谁报了
+            # 什么。执行器那边也会在自己的日志里记一行。
+            recorded = " ".join(str(finished.get("error") or "").split())[:200]
+
+            def code(value) -> str:
+                return "-" if value is None else str(value)
+
+            print(f"[hub] late finish for {job_id} ignored: recorded "
+                  f"{finished.get('status')} (exit {code(finished.get('exit_code'))}"
+                  f"{': ' + recorded if recorded else ''}), reported {status} "
+                  f"(exit {code(exit_code)}) by "
+                  f"{str(body.get('host') or '-').strip()}/"
+                  f"{str(body.get('worker') or '-').strip()}", flush=True)
         payload = dict(finished)
         payload["finish_accepted"] = outcome in (FINISH_RECORDED,
                                                  FINISH_CANCELLED)

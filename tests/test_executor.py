@@ -1091,6 +1091,65 @@ class PendingDurabilityTests(unittest.TestCase):
             self.assertEqual(self.exec.replay_pending(), 0)
         self.assertTrue(pending.exists(), "代理/路由没对上的 404 要照旧重放")
 
+    # -------------------------------------------------- 没被采用的结果留痕
+    def test_result_the_hub_did_not_adopt_is_logged(self):
+        # hub 已经自己结算过（例如主机失联回收成 error）：迟到的真实结果不会
+        # 被采用。执行器这边要留一行，否则只看得到「上报成功」。
+        outcome = {"status": "succeeded", "exit_code": 0, "error": ""}
+        self.exec._persist_pending("job-a", outcome)
+        answer = {"id": "job-a", "status": "error", "exit_code": -1,
+                  "error": "host h1 heartbeat lost (last seen 960s ago); reaped",
+                  "finish_accepted": False, "finish_reason": "conflict"}
+        with mock.patch.object(self.client, "post_json", return_value=answer), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.exec._deliver("job-a", outcome), "reported")
+        line = stderr.getvalue()
+        self.assertIn("hub kept its own result for job-a", line)
+        self.assertIn("recorded error (exit -1): host h1 heartbeat lost", line)
+        self.assertIn("reported succeeded (exit 0)", line)
+        self.assertFalse(self.pending("job-a").exists(), "这份结果已经了结")
+
+    def test_adopted_and_duplicate_results_are_not_logged(self):
+        outcome = {"status": "failed", "exit_code": 2, "error": ""}
+        for answer in ({"ok": True},                       # 旧 hub：没有这些字段
+                       {"finish_accepted": True, "finish_reason": "recorded"},
+                       {"finish_accepted": False, "finish_reason": "duplicate"}):
+            with self.subTest(answer=answer):
+                self.exec._persist_pending("job-a", outcome)
+                with mock.patch.object(self.client, "post_json",
+                                       return_value=answer), \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(self.exec._deliver("job-a", outcome),
+                                     "reported")
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_refused_result_is_logged_before_it_is_dropped(self):
+        outcome = {"status": "succeeded", "exit_code": 0, "error": ""}
+        self.exec._persist_pending("job-a", outcome)
+        self.client.finish_failures = 1
+        self.client.finish_error = HubError(
+            "POST /api/exec/jobs/job-a/finish -> HTTP 409", status=409,
+            payload={"error": "job is queued again; the result is not recorded",
+                     "finish_rejected": True, "finish_reason": "not_running"})
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.exec._deliver("job-a", outcome), "settled")
+        line = stderr.getvalue()
+        self.assertIn("hub refused the result for job-a (not_running)", line)
+        self.assertIn("job is queued again", line)
+        self.assertIn("succeeded (exit 0)", line)
+
+    def test_missing_exit_codes_are_written_as_a_dash(self):
+        outcome = {"status": "error", "exit_code": None, "error": "boom"}
+        self.exec._persist_pending("job-a", outcome)
+        answer = {"status": "cancelled", "exit_code": None, "error": "",
+                  "finish_accepted": False, "finish_reason": "conflict"}
+        with mock.patch.object(self.client, "post_json", return_value=answer), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.exec._deliver("job-a", outcome)
+        self.assertIn("recorded cancelled (exit -)", stderr.getvalue())
+        self.assertIn("reported error (exit -)", stderr.getvalue())
+        self.assertFalse(self.pending("job-a").exists())
+
     # -------------------------------------------------- 不重复发送
     def test_a_result_being_delivered_is_not_sent_twice(self):
         pending = self.pending("job-a")
