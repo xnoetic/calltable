@@ -715,6 +715,7 @@ complete starting point). Keys include:
 | `webhook_timeout`, `webhook_max_attempts`, `webhook_retry_base_seconds`, `webhook_max_delay_seconds` | 0.3: delivery retry policy (defaults 10 s / 6 / 2 s / 300 s) |
 | `estimate_window`, `estimate_min_samples` | 0.3: ETA sample window (20) and minimum samples (3) |
 | `max_wait_seconds`, `max_waiters`, `max_event_streams`, `event_heartbeat_seconds`, `event_retention` | 0.3: long-poll/SSE limits |
+| `io_stall_seconds` | hub: how long a request or response body may make no progress before the connection is dropped (default 120, `0` disables). It is an inactivity limit: a slow upload that keeps moving is not affected. A stalled upload gets `408` and frees its upload slot |
 | `idempotency_window_seconds` | 0.3: how long an idempotency key is remembered (default 24 h) |
 | `public_url` | 0.3: dashboard base URL placed in webhook payloads (never contains a token) |
 

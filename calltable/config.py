@@ -186,6 +186,16 @@ class Config:
         return max(1, min(600, int(self.raw.get("max_wait_seconds", 60))))
 
     @property
+    def io_stall_seconds(self) -> float:
+        """hub 连接上读写停顿的时限（秒）；``0`` 关掉。
+
+        socket 超时按每次 recv、每一小块（64 KiB）send 计：读请求体时只要一直
+        有字节到就不算停顿，再慢的上传也不受影响；写响应时每一小块要在这个时间
+        内被对端收走。空闲的 keep-alive 连接也在这之后关掉。
+        """
+        return max(0.0, float(self.raw.get("io_stall_seconds", 120)))
+
+    @property
     def max_waiters(self) -> int:
         """同时挂起的长轮询连接上限。"""
         return max(1, int(self.raw.get("max_waiters", 16)))

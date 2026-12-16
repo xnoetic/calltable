@@ -451,6 +451,7 @@ hub 和执行器共用一个 JSON 文件（`config.example.json` 是完整的起
 | `webhook_timeout`、`webhook_max_attempts`、`webhook_retry_base_seconds`、`webhook_max_delay_seconds` | 0.3：投递重试策略（默认 10 秒 / 6 次 / 2 秒 / 300 秒） |
 | `estimate_window`、`estimate_min_samples` | 0.3：预计时间的采样窗口（20）和最少采样数（3） |
 | `max_wait_seconds`、`max_waiters`、`max_event_streams`、`event_heartbeat_seconds`、`event_retention` | 0.3：长轮询/SSE 的限制 |
+| `io_stall_seconds` | hub：请求体或响应体连续多久没有进度就断开连接（默认 120，`0` 关闭）。按停顿算，不是总时长：慢但一直在传的上传不受影响。停顿的上传回 `408`，并让出上传名额 |
 | `idempotency_window_seconds` | 0.3：幂等 key 保留多久（默认 24 小时） |
 | `public_url` | 0.3：写进 webhook 载荷的看板基础 URL（不含 token） |
 

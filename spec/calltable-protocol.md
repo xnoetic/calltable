@@ -51,6 +51,40 @@ The hub advertises what it supports in `GET /api/health`:
 
 Clients must treat unknown capability strings as unsupported.
 
+### 1.1 Request bodies and connection reuse
+
+The length of a request body is given by exactly one `Content-Length` header
+(absent means no body). Everything else is refused before a byte of the body is
+read:
+
+| status | when |
+| --- | --- |
+| `400` | `Content-Length` is negative, not a decimal number, or given several times with different values; or the peer closed the connection before the declared length arrived (`incomplete request body`) |
+| `411` | a `Transfer-Encoding` header is present (chunked request bodies are not supported) |
+| `413` | the declared length is above the route's limit: 8 MiB for JSON, 1 GiB for a bundle (whole or accumulated parts), 512 MiB for an artifact or a log chunk |
+| `408` | the body stalled: no byte arrived for `io_stall_seconds` (default 120 s) |
+
+Whenever the hub answers while part of the declared body is still unread (the
+cases above, but also `401`, `404`, a `409` for a bundle part at the wrong
+offset, `503` when the upload slots are busy, …) it sends `Connection: close`
+and does not reuse the connection: the remaining bytes are not the next
+request. Before closing it reads and discards what the peer is still sending,
+up to 8 MiB and 5 s, so the client can read the answer instead of seeing a
+reset. `POST /api/jobs/<id>/cancel` and `POST /api/jobs/<id>/heartbeat` ignore
+their body but consume it, so a keep-alive connection stays usable.
+
+`io_stall_seconds` is an inactivity limit, not a deadline for the whole
+transfer. Reading a request body only fails when no byte arrives for that long,
+so an upload that keeps moving is never cut off, however slow. A response is
+written in 64 KiB pieces and each piece must be taken by the peer within that
+time (about 0.5 KiB/s at the default). An idle keep-alive connection is closed
+after the same time; `0` disables the limit. A stalled or interrupted whole-file upload leaves no
+partial file; a stalled bundle *part* keeps the bytes that arrived, and the
+client resumes from the `received` count as usual. On
+`POST /api/exec/jobs/<id>/finish` only `413` carries `finish_rejected`
+(§2.1): `400` for an incomplete body and `408` are transport errors that a
+retry can fix.
+
 ## 2. Job state machine
 
 ```
@@ -128,6 +162,7 @@ same `finish_reason` vocabulary:
 | `409` | `other_owner` | the job runs on another `host`, or the reported `worker` is not the one that claimed it |
 | `409` | `not_running` | the job is queued again (a provider host that never attached it was requeued, `requeue_unattached`) |
 | `400` | `bad_request` | body is not a JSON object, `status` is not a terminal state, or `exit_code` is not an integer/`null` (booleans are refused) |
+| `413` | `bad_request` | the body is larger than the JSON limit (§1.1) |
 | `404` | `unknown` | no such job (unknown id, or purged between the check and the write) |
 
 A rejection never writes: `status`, `exit_code`, `error` (including the reason

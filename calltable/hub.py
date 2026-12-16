@@ -43,6 +43,15 @@ MAX_JSON = 8 * 1024 * 1024
 MAX_BUNDLE = 1024 * 1024 * 1024
 MAX_ARTIFACT = 512 * 1024 * 1024
 IO_BLOCK = 1024 * 1024
+#: 写响应时一次交给 socket 的最大字节数。写超时按「一次 sendall」算：块小，慢
+#: 链路上只要还有进度，就不会因为一大块没发完而被当成停顿。
+WRITE_BLOCK = 64 * 1024
+#: 响应已经发出、请求体还没读完时，关连接之前最多再读掉这么多字节、等这么久
+#: （见 Handler._linger）。够一个 bundle 分块（客户端默认 4 MiB）和所有 JSON。
+LINGER_BYTES = 8 * 1024 * 1024
+LINGER_SECONDS = 5.0
+#: lingering 期间单次 recv 的等待上限：对端发完了（或不发了）就不再等。
+LINGER_PAUSE = 1.0
 UPLOAD_SLOTS = 2
 #: 单任务最多几个 webhook（防止误提交一个巨大的列表）。
 MAX_JOB_WEBHOOKS = 10
@@ -57,6 +66,9 @@ class Hub:
     def __init__(self, config: Config, store: Store | None = None, *,
                  cloudrun_api=None):
         self.config = config
+        #: 连接上读写停顿的时限（见 Handler.setup）。启动时就读出来，而且在打开
+        #: 数据库之前：配置写错了要在这里报错，不是等每来一条连接才在处理线程里炸。
+        self.io_stall_seconds = config.io_stall_seconds
         self.data_dir = config.data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.bundles = self.data_dir / "bundles"
@@ -802,9 +814,32 @@ def profile_to_dict(profile: Profile | None, command: list[str] | None = None) -
 
 # ------------------------------------------------------------------ HTTP
 
+class BodyError(Exception):
+    """请求体不合规或没读完；``status`` 是要回的 HTTP 状态码。
+
+    抛出时请求体里还有没读走的字节（或者根本不知道它在哪结束），所以回完这个
+    响应连接就关掉，见 :meth:`Handler._end_headers`。故意不从 ValueError 派生：
+    各路由里把 ValueError 统一转成 400 的 ``except`` 不该把 413 / 408 也吞成 400。
+    """
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"calltable/{__version__}"
+    #: 本次请求声明的请求体里还没读走的字节数；-1 表示长度不合法、不知道请求体
+    #: 在哪结束。响应发出时不为 0 就不再复用这条连接：剩下的字节不是下一个请求。
+    _body_left = 0
+
+    def setup(self):
+        # 读写停顿的时限：socket 超时按每次 recv、每一小块 send 各自计时，慢但
+        # 一直有进度的上传 / 下载不受影响；空闲的 keep-alive 连接到点关掉。
+        stall = self.hub.io_stall_seconds
+        self.timeout = stall if stall > 0 else None
+        super().setup()
 
     @property
     def hub(self) -> Hub:
@@ -815,7 +850,8 @@ class Handler(BaseHTTPRequestHandler):
         """日志里把 query 脱敏：token 可能出现在产物下载链接里（A9）。"""
         message = fmt % args
         message = re.sub(r"(token=)[^&\s\"]+", r"\1***", message)
-        if args and str(args[1]).startswith(("4", "5")):
+        # 只打 4xx / 5xx 的访问日志；log_error（连接空闲超时等）只带一个参数。
+        if len(args) > 1 and str(args[1]).startswith(("4", "5")):
             print(f"[hub] {self.address_string()} {message}", flush=True)
 
     def _send(self, status: int, body: bytes | str = b"",
@@ -827,15 +863,39 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         for key, value in (headers or {}).items():
             self.send_header(key, value)
-        self.end_headers()
+        self._end_headers()
         if body:
-            self.wfile.write(body)
+            self._write(body)
+
+    def _end_headers(self) -> None:
+        """结束响应头。请求体没读完时声明并执行「这条连接不再复用」。"""
+        if self._body_left:
+            # send_header 见到 Connection: close 会顺带置 close_connection。
+            self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _write(self, data) -> None:
+        """按 WRITE_BLOCK 分块写响应体（每一块各自受写超时约束）。"""
+        view = memoryview(data)
+        for start in range(0, len(view), WRITE_BLOCK):
+            self.wfile.write(view[start:start + WRITE_BLOCK])
 
     def _json(self, status: int, payload, headers: dict | None = None):
         self._send(status, json.dumps(payload, ensure_ascii=False), headers=headers)
 
     def _error(self, status: int, message: str):
         self._json(status, {"error": message})
+
+    def _fail(self, status: int, message: str) -> None:
+        """处理请求时出了错：回一个错误响应；对端已经不在了就只关连接。
+
+        给 do_GET / do_POST 的 ``except`` 用：在 ``except`` 里再抛出的异常不会被
+        同一个 ``try`` 的其它分支接住，会一路冒到 socketserver 去打一屏栈。
+        """
+        try:
+            self._error(status, message)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
 
     def _stream_file(self, path: Path, ctype: str = "application/octet-stream",
                      headers: dict | None = None):
@@ -862,14 +922,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
-            self.end_headers()
+            self._end_headers()
             while True:
                 block = handle.read(IO_BLOCK)
                 if not block:
                     break
                 try:
-                    self.wfile.write(block)
-                except (BrokenPipeError, ConnectionResetError):
+                    self._write(block)
+                except (ConnectionError, TimeoutError):
+                    # 对端断开，或者一直不收（写停顿超时）：响应只发了一半，
+                    # 这条连接不能再用。
+                    self.close_connection = True
                     return
 
     def _authorized(self) -> bool:
@@ -882,42 +945,132 @@ class Handler(BaseHTTPRequestHandler):
         token = (self.query.get("token") or [""])[0]
         return token == self.hub.config.token_value
 
+    # ---- 请求体 -----------------------------------------------------
+    def _declared_length(self) -> int:
+        """请求体长度：只认一个合法的 ``Content-Length``（没有就是 0）。
+
+        不支持 ``Transfer-Encoding``（分块的请求体会被当成没有请求体，剩下的
+        字节接着被解析成下一个请求）；负数、非数字、互相矛盾的多个值都拒掉。
+        """
+        if self.headers.get("Transfer-Encoding") is not None:
+            raise BodyError(411, "Transfer-Encoding is not supported; send the "
+                                 "request body with Content-Length")
+        # HTTP/0.9 的请求没有头，新版 http.server 给的是一个普通 dict。
+        get_all = getattr(self.headers, "get_all", None)
+        values = [value.strip() for value in
+                  (get_all("Content-Length") if get_all else None) or []]
+        if not values:
+            return 0
+        if len(set(values)) != 1 or not re.fullmatch(r"[0-9]{1,18}", values[0]):
+            raise BodyError(400, "invalid Content-Length: "
+                                 + ", ".join(repr(value) for value in values))
+        return int(values[0])
+
+    def _limit_body(self, limit: int) -> int:
+        """声明的请求体长度；超过 ``limit`` 直接 413，一个字节都不读。"""
+        if self._body_left > limit:
+            raise BodyError(413, f"request body too large: {self._body_left} "
+                                 f"> {limit} bytes")
+        return self._body_left
+
+    def _read_some(self, size: int) -> bytes:
+        """从请求体里读一次（至多 ``size`` 字节，至少 1 字节）。
+
+        一次底层 recv：先到的字节先交给调用方落盘，停顿时已经收到的不会跟着
+        丢。对端提前断开是 400，超过停顿时限没有新数据是 408。
+        """
+        try:
+            block = self.rfile.read1(min(size, self._body_left))
+        except TimeoutError:
+            raise BodyError(408, "request body stalled: no data for "
+                                 f"{self.timeout:g}s") from None
+        except OSError as exc:
+            raise BodyError(400, "connection lost while reading the request "
+                                 f"body: {exc}") from None
+        if not block:
+            raise BodyError(400, "incomplete request body")
+        self._body_left -= len(block)
+        return block
+
+    def _read_full(self, size: int) -> bytes:
+        """读满 ``size`` 字节（或读到请求体结束）。"""
+        size = min(size, self._body_left)
+        blocks: list[bytes] = []
+        while size > 0:
+            block = self._read_some(size)
+            blocks.append(block)
+            size -= len(block)
+        return b"".join(blocks)
+
+    def _discard_body(self, limit: int = MAX_JSON) -> None:
+        """这条路由不看请求体：读掉它（有上限），连接才能接着用。"""
+        if 0 < self._body_left <= limit:
+            self._read_full(self._body_left)
+
+    def _linger(self) -> None:
+        """响应已发出、请求体没读完：把对端已经在发的字节读掉一部分再关连接。
+
+        直接关掉一条还有未读数据的连接，内核会回 RST；对端这时多半还在发请求
+        体，结果连刚才那个响应（401 / 404 / 409 / 413 …）都读不到，只看到连接
+        被重置。分块上传靠 409 里的 ``received`` 续传，尤其不能丢。读多少、等
+        多久都有上限，读掉的字节直接丢弃，连接照样不复用。
+        """
+        if not self._body_left:
+            return
+        self.close_connection = True
+        budget = LINGER_BYTES if self._body_left < 0 else min(self._body_left,
+                                                              LINGER_BYTES)
+        deadline = time.monotonic() + LINGER_SECONDS
+        try:
+            self.connection.settimeout(LINGER_PAUSE)
+            while budget > 0 and time.monotonic() < deadline:
+                block = self.rfile.read1(min(IO_BLOCK, budget))
+                if not block:
+                    break
+                budget -= len(block)
+        except (OSError, ValueError):
+            pass  # 读超时（对端不发了）、连接已断、读端已经因停顿作废
+
     def _body_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_JSON:
-            raise ValueError(f"body too large: {length}")
-        raw = self.rfile.read(length) if length else b""
+        raw = self._read_full(self._limit_body(MAX_JSON))
         if not raw:
             return {}
         return json.loads(raw.decode("utf-8"))
 
     def _save_body(self, dest: Path, limit: int) -> int:
-        """流式落盘（I7）：不把整个上传读进内存。返回字节数。"""
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
-            raise ValueError(f"body too large: {length} > {limit}")
-        remaining = length
+        """流式落盘（I7）：不把整个上传读进内存。返回字节数。
+
+        没收全（对端断开、停顿超时）时把半截文件删掉再抛：bundles 目录里没
+        登记进库的文件没有人清。
+        """
+        length = self._limit_body(limit)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("wb") as handle:
-            while remaining > 0:
-                block = self.rfile.read(min(IO_BLOCK, remaining))
-                if not block:
-                    break
-                handle.write(block)
-                remaining -= len(block)
-        if remaining:
-            raise ValueError("incomplete request body")
+        try:
+            with dest.open("wb") as handle:
+                while self._body_left > 0:
+                    handle.write(self._read_some(IO_BLOCK))
+        except BaseException:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return length
 
     def _route(self):
+        # 请求体长度校验通过之前按「不明」算：这期间出的任何响应（包括下面解析
+        # 请求目标失败的 400）都要关连接。同一条连接上的上一个请求留下的值也在
+        # 这里作废。
+        self._body_left = -1
         parsed = urllib.parse.urlparse(self.path)
         self.query = urllib.parse.parse_qs(parsed.query)
+        self._body_left = self._declared_length()
         return parsed.path
 
     # ---- GET --------------------------------------------------------
     def do_GET(self):
-        path = self._route()
         try:
+            path = self._route()
             if path == "/api/health":
                 return self._json(200, {
                     "ok": True, "version": __version__,
@@ -1024,8 +1177,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"commits": commits})
 
             return self._error(404, "not found")
+        except BodyError as exc:
+            return self._fail(exc.status, str(exc))
+        except (ConnectionError, TimeoutError):
+            # 响应写到一半对端断开或不收了：没法再回错误，关连接了事。
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - 兜底
-            return self._error(500, f"{type(exc).__name__}: {exc}")
+            return self._fail(500, f"{type(exc).__name__}: {exc}")
+        finally:
+            self._linger()
 
     def _serve_artifact(self, job_id: str, name: str):
         art = self.hub.store.artifact(job_id, name)
@@ -1147,8 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
             self.hub.event_slots.release()
 
     def do_POST(self):
-        path = self._route()
         try:
+            path = self._route()
             if not self._authorized():
                 return self._error(401, "unauthorized")
 
@@ -1234,6 +1394,7 @@ class Handler(BaseHTTPRequestHandler):
 
             match = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
             if match:
+                self._discard_body()
                 job = self.hub.store.request_cancel(match.group(1))
                 if not job:
                     return self._error(404, "no such job")
@@ -1241,6 +1402,7 @@ class Handler(BaseHTTPRequestHandler):
 
             match = re.fullmatch(r"/api/jobs/([^/]+)/heartbeat", path)
             if match:
+                self._discard_body()
                 job = self.hub.store.touch_hold(match.group(1))
                 if not job:
                     return self._error(404, "no such job")
@@ -1279,10 +1441,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._create_job()
 
             return self._error(404, "not found")
+        except BodyError as exc:
+            return self._fail(exc.status, str(exc))
         except ValueError as exc:
-            return self._error(400, str(exc))
+            return self._fail(400, str(exc))
+        except (ConnectionError, TimeoutError):
+            # 响应写到一半对端断开或不收了：没法再回错误，关连接了事。
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - 兜底
-            return self._error(500, f"{type(exc).__name__}: {exc}")
+            return self._fail(500, f"{type(exc).__name__}: {exc}")
+        finally:
+            self._linger()
 
     # ---- 终态上报 ---------------------------------------------------
     def _finish_job(self, job_id: str):
@@ -1307,6 +1476,13 @@ class Handler(BaseHTTPRequestHandler):
         """
         try:
             body = self._body_json()
+        except BodyError as exc:
+            if exc.status == 413:
+                # 超过上限的结果重发多少次都一样：明确拒收。
+                return self._finish_rejection(413, FINISH_BAD_REQUEST, str(exc))
+            # 请求体没收全 / 停顿 / 分帧不对：传输层的问题，重发可能就好了，
+            # 不能带 finish_rejected 让执行器把这份结果丢掉。
+            raise
         except ValueError as exc:
             return self._finish_rejection(400, FINISH_BAD_REQUEST, str(exc))
         if not isinstance(body, dict):
@@ -1397,17 +1573,13 @@ class Handler(BaseHTTPRequestHandler):
             if offset != current:
                 return self._json(409, {"upload_id": upload_id,
                                         "received": current})
-            length = int(self.headers.get("Content-Length") or 0)
-            if current + length > MAX_BUNDLE:
+            if current + self._body_left > MAX_BUNDLE:
                 return self._error(413, "bundle too large")
-            remaining = length
+            # 这一块没收全（断开、停顿）时，已经写进去的字节留着：客户端下次按
+            # 服务端的 received 续传。
             with target.open("ab") as handle:
-                while remaining > 0:
-                    block = self.rfile.read(min(IO_BLOCK, remaining))
-                    if not block:
-                        return self._error(400, "incomplete request body")
-                    handle.write(block)
-                    remaining -= len(block)
+                while self._body_left > 0:
+                    handle.write(self._read_some(IO_BLOCK))
             return self._json(200, {"upload_id": upload_id,
                                     "received": target.stat().st_size})
         finally:
@@ -1469,17 +1641,11 @@ class Handler(BaseHTTPRequestHandler):
             self.hub.upload_slots.release()
 
     def _append_log_stream(self, job_id: str):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_ARTIFACT:
-            return self._error(413, "log chunk too large")
-        remaining = length
+        length = self._limit_body(MAX_ARTIFACT)
         first = None
         truncated = False
-        while remaining > 0:
-            block = self.rfile.read(min(IO_BLOCK, remaining))
-            if not block:
-                return self._error(400, "incomplete request body")
-            remaining -= len(block)
+        while self._body_left > 0:
+            block = self._read_full(IO_BLOCK)
             start, cut = self.hub.store.append_log(job_id, block)
             if first is None:
                 first = start
