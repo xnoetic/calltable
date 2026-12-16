@@ -192,6 +192,59 @@ def _artifact_regex(pattern: str) -> re.Pattern[str]:
     out.append("$")
     return re.compile("".join(out))
 
+
+def _normalize_artifact_pattern(pattern: str) -> str:
+    """把产物 glob 规整成和扫描时的相对路径同一种写法。
+
+    去掉 ``./`` 前缀、中间的 ``.`` 段和多余的 ``/``（相对路径里没有这些，原样
+    拿去匹配一条都对不上）；以 ``/`` 结尾表示整个目录，补成 ``<目录>/**``。
+    规整后为空（``.``、``./``）返回空串，调用方按无效模式处理。
+    """
+    text = pattern.strip()
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    normalized = "/".join(parts)
+    if normalized and text.endswith("/"):
+        normalized += "/**"
+    return normalized
+
+
+def _is_literal(segment: str) -> bool:
+    return "*" not in segment and "?" not in segment
+
+
+def _names_directory(segments: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    """模式有没有把目录 ``parts`` **按字面**写出来。
+
+    前面各级目录要和模式的前几段对得上（``**`` 可以跨零层或多层），最后一级
+    目录名必须由一个不含通配符的段写明。``**/dist/*.js`` 写明了任意层下的
+    ``dist``；``**/*.js``、``*/x``、``d*st/x`` 只是碰巧能匹配，不算。
+    """
+    last = len(parts) - 1
+    # 记下走过的 (段, 层)：多个 ``**`` 叠在一起时不记忆的话，分支数随目录深度
+    # 成倍增长，而这一步发生在扫描时限检查之前。
+    seen: dict[tuple[int, int], bool] = {}
+
+    def walk(si: int, pi: int) -> bool:
+        if si >= len(segments):
+            return False
+        key = (si, pi)
+        if key in seen:
+            return seen[key]
+        segment = segments[si]
+        if segment == "**":
+            # 跨零层：看下一段；跨一层：只有不是最后一级时才行（最后一级必须
+            # 是字面写出来的）。
+            found = walk(si + 1, pi) or (pi < last and walk(si, pi + 1))
+        elif pi == last:
+            found = _is_literal(segment) and segment == parts[pi]
+        else:
+            found = (_artifact_regex(segment).fullmatch(parts[pi]) is not None
+                     and walk(si + 1, pi + 1))
+        seen[key] = found
+        return found
+
+    return walk(0, 0)
+
 class Aborted(Exception):
     """准备阶段被取消或超时。"""
 
@@ -1439,38 +1492,80 @@ class Executor:
         不能依赖 ``Path.glob("**/...")``：它会遍历 node_modules 等巨型目录，
         实测在 Windows 上超过 10 分钟，导致主进程已退出而 job 仍显示 running。
         这里用 os.walk 剪枝 + 总时限，保证任务结束不被产物收集拖住。
+
+        匹配规则：
+
+        * 模式先规整（:func:`_normalize_artifact_pattern`）：``./out/a.txt`` 与
+          ``out/a.txt`` 等价，``out/`` 是整个目录；
+        * 不含通配符的模式如果指到一个目录，收它下面的所有文件；
+        * :data:`ARTIFACT_SKIP_DIRS` 里的大目录照旧剪掉，除非某条模式把它按
+          字面写了出来（``dist/*.whl``、``**/coverage/lcov.info``），那就是明说
+          要从那里收（:func:`_names_directory`）。
+
+        一个文件都没匹配到时往任务日志里补一行说明（:meth:`_explain_no_artifacts`），
+        不进返回的 notes：notes 会并进任务的 ``error``，而零匹配不是错误。
         """
         notes: list[str] = []
         seen: set[str] = set()
         count = 0
         root = work.resolve()
         regexes = []
+        segments: list[tuple[str, ...]] = []
+        literal_dirs: set[str] = set()
         for pattern in patterns:
-            if ".." in Path(pattern).parts:
+            normalized = _normalize_artifact_pattern(pattern)
+            text = pattern.strip()
+            # 只收工作区里的东西：`..`、绝对路径、盘符都不是相对工作区的写法。
+            if (".." in re.split(r"[\\/]+", text) or not normalized
+                    or text.startswith(("/", "\\"))
+                    or re.match(r"[A-Za-z]:", text)):
                 notes.append(f"artifact pattern rejected: {pattern}")
                 continue
-            regexes.append((pattern, _artifact_regex(pattern)))
+            regexes.append((pattern, _artifact_regex(normalized)))
+            parts = tuple(normalized.split("/"))
+            segments.append(parts)
+            if all(_is_literal(part) for part in parts):
+                literal_dirs.add(normalized)
         if not regexes:
             return notes
         deadline = time.monotonic() + ARTIFACT_SCAN_SECONDS
         truncated = False
+        scanned = 0
+        pruned: set[str] = set()
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(
-                name for name in dirnames
-                if name not in ARTIFACT_SKIP_DIRS
-                and not (Path(dirpath) / name).is_symlink())
+            try:
+                here = Path(dirpath).relative_to(root).parts
+            except ValueError:
+                here = ()
+            kept = []
+            for name in sorted(dirnames):
+                if (Path(dirpath) / name).is_symlink():
+                    continue
+                if name in ARTIFACT_SKIP_DIRS and not any(
+                        _names_directory(parts, (*here, name))
+                        for parts in segments):
+                    pruned.add(name)
+                    continue
+                kept.append(name)
+            dirnames[:] = kept
+            here_text = "/".join(here)
+            # 整个目录都要的情况：某条不含通配符的模式就是这个目录或它的上级。
+            whole = next((item for item in literal_dirs
+                          if here_text == item or here_text.startswith(item + "/")),
+                         None)
             for name in sorted(filenames):
                 # 用 >=：时间预算 0 表示「不允许扫描」，必须立即计为截断（
                 # Windows 上 time.monotonic() 精度 ~15.6ms，用 > 会漏判）。
                 if time.monotonic() >= deadline:
                     truncated = True
                     break
+                scanned += 1
                 path = Path(dirpath) / name
                 try:
                     rel = path.relative_to(root).as_posix()
                 except ValueError:
                     continue
-                matched = next(
+                matched = whole or next(
                     (pattern for pattern, regex in regexes if regex.fullmatch(rel)),
                     None)
                 if matched is None or rel in seen:
@@ -1499,7 +1594,38 @@ class Executor:
         if truncated:
             notes.append(f"artifact scan truncated after "
                          f"{ARTIFACT_SCAN_SECONDS:.0f}s")
+        if not seen:
+            self._explain_no_artifacts(job_id, [pattern for pattern, _ in regexes],
+                                       scanned, sorted(pruned), truncated)
         return notes
+
+    def _explain_no_artifacts(self, job_id: str, patterns: list[str],
+                              scanned: int, pruned: list[str],
+                              truncated: bool) -> None:
+        """产物模式一个文件都没匹配到：在任务日志末尾补一行说明。
+
+        只是给看日志的人一个交代（模式写错了？输出目录被剪枝了？），不改任务
+        的状态、退出码和 error；发不出去就算了。
+        """
+        shown = ", ".join(repr(pattern) for pattern in patterns[:8])
+        if len(patterns) > 8:
+            shown += f", ... ({len(patterns)} patterns)"
+        details = [f"scanned {scanned} file(s)"]
+        if truncated:
+            details.append("the scan was cut short")
+        if pruned:
+            details.append(
+                "skipped director" + ("y " if len(pruned) == 1 else "ies ")
+                + ", ".join(pruned[:8]) + (" ..." if len(pruned) > 8 else "")
+                + " (name one in a pattern to collect from it)")
+        line = (f"\n[calltable] artifacts: no files matched {shown} "
+                f"({'; '.join(details)})\n")
+        try:
+            self.client.request(
+                "POST", f"/api/jobs/{job_id}/logs", data=line.encode("utf-8"),
+                headers={"Content-Type": "application/octet-stream"})
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 清理
     def _schedule_cleanup(self, run_dir: Path, status: str) -> None:

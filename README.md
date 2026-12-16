@@ -813,7 +813,15 @@ prefixes, and the step is dropped when the job command starts with one of them
 An unknown step or an empty prefix makes the profile invalid.
 
 `env_files` are sourced with `. <file>` on Linux; a missing file fails the job
-with exit code 97. `artifacts` are worktree-relative globs (`**` supported). A
+with exit code 97. `artifacts` are worktree-relative globs (`**` supported):
+`./out/*.xml` is the same as `out/*.xml`, and a pattern without wildcards that
+names a directory (`TestResults`, `coverage/`) collects everything under it.
+The scan has a time limit and skips directories that are usually huge
+(`node_modules`, `.git`, `.venv`, `dist`, `target`, `coverage`, …) unless a
+pattern names the directory literally: `dist/*.whl` and `**/coverage/lcov.info`
+are collected, while `**/*.whl` does not descend into `dist`. When no file
+matches, the job log ends with a `[calltable] artifacts: no files matched …`
+line; the job's status and exit code are not affected. A
 profile for a Cloud Run host adds a `cloudrun` block that describes the
 project's image; see [Set it up](#set-it-up).
 

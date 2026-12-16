@@ -507,7 +507,7 @@ cp profiles/examples/dotnet@runner-a.json profiles/dotnet@runner-a.json
 
 `setup_skip_for` 让不需要某些 `setup` 步骤的命令跳过它们：键是 `setup` 里已有的步骤，值是一组 argv 前缀；任务命令以其中某个前缀开头时，这一步就不跑（`["lake", "build"]` 命中 `lake build Foo`，不命中 `bash -c "lake build"`）。步骤名不在 `setup` 里或前缀为空时，profile 无效。
 
-`env_files` 在 Linux 上用 `. <file>` 加载；文件不存在时任务失败，退出码 97。`artifacts` 是相对工作区的 glob（支持 `**`）。Cloud Run 主机的 profile 还要加一个 `cloudrun` 块，描述项目的镜像；见[配置步骤](#配置步骤)。
+`env_files` 在 Linux 上用 `. <file>` 加载；文件不存在时任务失败，退出码 97。`artifacts` 是相对工作区的 glob（支持 `**`）：`./out/*.xml` 等同于 `out/*.xml`；不含通配符、指到一个目录的模式（`TestResults`、`coverage/`）收这个目录下的所有文件。扫描有时限，并且跳过通常很大的目录（`node_modules`、`.git`、`.venv`、`dist`、`target`、`coverage` 等），除非模式把目录名按字面写了出来：`dist/*.whl`、`**/coverage/lcov.info` 会收，`**/*.whl` 不会进 `dist`。一个文件都没匹配到时，任务日志末尾会多一行 `[calltable] artifacts: no files matched …`，任务的状态和退出码不受影响。Cloud Run 主机的 profile 还要加一个 `cloudrun` 块，描述项目的镜像；见[配置步骤](#配置步骤)。
 
 ## 仓库声明（`.calltable.json`）
 

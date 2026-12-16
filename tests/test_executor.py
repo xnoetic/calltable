@@ -914,6 +914,199 @@ class ArtifactRegexTests(unittest.TestCase):
 
 
 
+class ArtifactClient(FakeClient):
+    """记下每个产物的相对路径（X-Calltable-Path）和发到任务日志里的字节。"""
+
+    def __init__(self):
+        super().__init__()
+        self.names: list[str] = []
+        self.log_posts: list[bytes] = []
+        self.log_error: Exception | None = None
+
+    def upload_file(self, path, file_path, headers=None):
+        import urllib.parse
+        self.names.append(urllib.parse.unquote(
+            (headers or {}).get("X-Calltable-Path", "")))
+        return super().upload_file(path, file_path, headers=headers)
+
+    def request(self, method, path, data=None, **kwargs):
+        if method == "POST" and path.endswith("/logs"):
+            if self.log_error is not None:
+                raise self.log_error
+            self.log_posts.append(bytes(data or b""))
+            return {"start": 0, "bytes": len(data or b"")}, {}
+        return super().request(method, path, data=data, **kwargs)
+
+
+class ArtifactMatchingTests(unittest.TestCase):
+    """产物 glob 的匹配规则（issue #19「产物」）：``./`` 前缀、显式写出的输出
+    目录、零匹配时的说明。扫描时限和大目录剪枝照旧。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.config = make_config(self.root)
+        self.client = ArtifactClient()
+        self.exec = Executor(self.config, client=self.client)
+        self.work = self.root / "job" / "work"
+        self.work.mkdir(parents=True)
+
+    def tearDown(self):
+        self.exec.stop()
+        self.tmp.cleanup()
+
+    def tree(self, *files: str) -> None:
+        for name in files:
+            path = self.work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x", encoding="utf-8")
+
+    def collect(self, *patterns: str) -> tuple[list[str], list[str]]:
+        self.client.names.clear()
+        notes = self.exec._collect_artifacts("job-a", self.work, list(patterns))
+        return sorted(self.client.names), notes
+
+    def log_text(self) -> str:
+        return b"".join(self.client.log_posts).decode("utf-8")
+
+    # ---------------------------------------------------------- ./ 前缀
+    def test_dot_slash_prefix_matches_like_the_bare_pattern(self):
+        self.tree("reports/junit.xml", "out/a/b.txt", "out/c.txt", "other.txt")
+        names, notes = self.collect("./reports/junit.xml", "./out/**/*.txt")
+        self.assertEqual(names, ["out/a/b.txt", "out/c.txt", "reports/junit.xml"])
+        self.assertEqual(notes, [])
+        # 中间多写的 `/`、`./` 也不影响。
+        names, _ = self.collect("out//a/./b.txt")
+        self.assertEqual(names, ["out/a/b.txt"])
+
+    def test_patterns_that_are_not_worktree_relative_are_rejected(self):
+        # 去掉 `./` 不等于把绝对路径、盘符、`..` 也当成工作区里的相对路径。
+        self.tree("etc/passwd", "out/a.txt")
+        for pattern in ("/etc/passwd", "\\out\\a.txt", "C:/out/a.txt",
+                        "out/../etc/passwd", "out\\..\\etc\\passwd", ".", "./",
+                        " ../etc/passwd", "\t/etc/passwd"):
+            with self.subTest(pattern=pattern):
+                names, notes = self.collect(pattern)
+                self.assertEqual(names, [])
+                self.assertEqual(notes, [f"artifact pattern rejected: {pattern}"])
+        # 被拒的模式有自己的说明，不再补「零匹配」那一行。
+        self.assertEqual(self.client.log_posts, [])
+
+    # ---------------------------------------------------------- 显式写出的目录
+    def test_explicitly_named_output_directories_are_scanned(self):
+        # dist / coverage / target 默认被剪掉（它们常常很大）；模式里把目录名
+        # 按字面写出来，就是明说要从那里收。
+        self.tree("dist/app-1.0.whl", "coverage/lcov.info",
+                  "pkg/target/site/index.html", "packages/web/dist/main.js")
+        names, notes = self.collect("dist/*.whl", "coverage/lcov.info",
+                                    "pkg/target/site/**", "**/dist/*.js")
+        self.assertEqual(names, ["coverage/lcov.info", "dist/app-1.0.whl",
+                                 "packages/web/dist/main.js",
+                                 "pkg/target/site/index.html"])
+        self.assertEqual(notes, [])
+
+    def test_a_directory_pattern_collects_everything_under_it(self):
+        self.tree("TestResults/a.trx", "TestResults/deep/b.trx",
+                  "coverage/html/index.html", "coverage/lcov.info", "src/a.py")
+        names, notes = self.collect("TestResults", "coverage/")
+        self.assertEqual(names, ["TestResults/a.trx", "TestResults/deep/b.trx",
+                                 "coverage/html/index.html", "coverage/lcov.info"])
+        self.assertEqual(notes, [])
+
+    def test_wildcards_do_not_unprune_large_directories(self):
+        # 只有按字面写出的目录名才算「显式」：`*`、`**`、`d*st` 碰巧能匹配到
+        # dist / node_modules 不算，剪枝照旧。
+        self.tree("dist/report.xml", "node_modules/pkg/report.xml",
+                  "node_modules/pkg/dist/app.whl", "build/report.xml",
+                  ".venv/lib/report.xml")
+        names, _ = self.collect("**/report.xml", "*/report.xml", "d*st/report.xml",
+                                "**/*.whl")
+        self.assertEqual(names, ["build/report.xml"])
+        # 写了 dist 只放开 dist：node_modules 里面的 dist 仍然进不去。
+        names, _ = self.collect("dist/*.xml", "**/dist/*.whl")
+        self.assertEqual(names, ["dist/report.xml"])
+
+    def test_stacked_double_stars_do_not_blow_up_on_deep_trees(self):
+        # 多个 `**` 叠在一起、目录又很深：判断「是不是显式写出的目录」不能随
+        # 深度成倍变慢（这一步在扫描时限检查之前）。
+        deep = tuple(f"d{index}" for index in range(60)) + ("node_modules",)
+        segments = ("**", "**", "**", "**", "**", "**", "x")
+        started = time.monotonic()
+        for _ in range(200):
+            self.assertFalse(executor_module._names_directory(segments, deep))
+        self.assertTrue(executor_module._names_directory(
+            ("**", "**", "node_modules", "**"), deep))
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_pruned_directories_are_not_even_walked(self):
+        self.tree("node_modules/pkg/a.js", "src/a.js")
+        seen: list[str] = []
+        real_walk = executor_module.os.walk
+
+        def walk(top, *args, **kwargs):
+            for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+                seen.append(Path(dirpath).name)
+                yield dirpath, dirnames, filenames
+
+        with mock.patch.object(executor_module.os, "walk", walk):
+            names, _ = self.collect("**/*.js")
+        self.assertEqual(names, ["src/a.js"])
+        self.assertNotIn("node_modules", seen)
+        self.assertNotIn("pkg", seen)
+
+    # ---------------------------------------------------------- 零匹配
+    def test_zero_matches_are_explained_in_the_job_log_only(self):
+        self.tree("src/a.py", "node_modules/pkg/report.xml")
+        names, notes = self.collect("reports/**/*.xml", "./out/*.txt")
+        self.assertEqual(names, [])
+        # 不进 notes：notes 会并进任务的 error，零匹配不是错误，状态和退出码
+        # 都不该因此多出一段「错误说明」。
+        self.assertEqual(notes, [])
+        text = self.log_text()
+        self.assertIn("[calltable] artifacts: no files matched", text)
+        self.assertIn("reports/**/*.xml", text)
+        self.assertIn("out/*.txt", text)
+        self.assertIn("node_modules", text)      # 提示：有目录被剪掉了
+        self.assertTrue(text.startswith("\n") and text.endswith("\n"))
+
+    def test_no_diagnostic_when_something_matched_or_nothing_was_asked(self):
+        self.tree("reports/a.xml")
+        self.collect("reports/*.xml", "never/*.bin")
+        self.collect()
+        self.assertEqual(self.client.log_posts, [])
+
+    def test_a_failing_log_post_does_not_disturb_the_job(self):
+        self.client.log_error = HubError("log upload failed")
+        names, notes = self.collect("reports/*.xml")
+        self.assertEqual((names, notes), ([], []))
+
+    def test_zero_matches_do_not_change_the_job_outcome(self):
+        # 端到端：命令成功、产物模式一个都没匹配到 → 仍是 succeeded / 0，
+        # error 为空，说明在任务日志里。
+        job = {"id": "job-z", "project": "demo", "host": "h1", "sha": "a" * 40,
+               "timeout": 60, "cmd": ["true"],
+               "profile_data": {"artifacts": ["reports/*.xml"]}}
+        mirror = self.exec.mirror_root / "demo.git"
+
+        def fake_clone(mirror_path, work, sha):
+            Path(work).mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(executor_module.gitops, "has_commit",
+                               return_value=True), \
+                mock.patch.object(executor_module.gitops, "clone_shared",
+                                  side_effect=fake_clone), \
+                mock.patch.object(self.exec, "_mirror_for", return_value=mirror), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.exec._run_job(job)
+        finish = [body for path, body in self.client.posts
+                  if path.endswith("/job-z/finish")]
+        self.assertEqual(len(finish), 1)
+        self.assertEqual((finish[0]["status"], finish[0]["exit_code"],
+                          finish[0]["error"]), ("succeeded", 0, ""))
+        self.assertIn("artifacts: no files matched 'reports/*.xml'",
+                      self.log_text())
+
+
 class RecordingClient(FakeClient):
     """在 FakeClient 上加三件事：记录每一次 finish 尝试（含失败的那几次）、
     能返回带状态码/payload 的错误、以及 Cloud Run 一次性执行器的 attach 路由。"""

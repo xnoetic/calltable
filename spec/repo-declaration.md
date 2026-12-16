@@ -142,6 +142,16 @@ executor matches every file against every pattern after the job has finished,
 so these limits bound that work. The executor also treats a run of three or
 more `*` like `**`, so a pattern cannot be made more expensive by repeating `*`.
 
+The executor matches patterns against worktree-relative paths written with
+`/`. A leading `./` and repeated `/` are ignored; a trailing `/`, or a pattern
+without wildcards that names a directory, collects everything under that
+directory. Directories that are usually huge (`node_modules`, `.git`, `.venv`,
+`dist`, `target`, `coverage`, …) are skipped unless a pattern names the
+directory literally (`dist/*.whl`, `**/coverage/lcov.info`); a wildcard that
+merely could match such a name (`**/*.whl`, `*/report.xml`) does not enter it.
+When nothing matches, the executor appends one explanatory line to the job log
+and leaves the job's status, exit code and `error` alone.
+
 The hub validates the patterns (no `..`, no absolute paths, the limits above), stores them on the
 job (`jobs.artifact_patterns`, echoed on the job object; `null` when absent),
 includes them in the idempotency fingerprint when present, and puts them into
