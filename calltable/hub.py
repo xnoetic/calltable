@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import select
 import socket
@@ -1181,7 +1182,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/events":
                 return self._stream_events()
             if path == "/api/state":
-                return self._json(200, self._state())
+                day_start = None
+                raw = (self.query.get("day_start") or [""])[0]
+                if raw:
+                    try:
+                        day_start = float(raw)
+                    except ValueError:
+                        day_start = -1.0
+                    if not (math.isfinite(day_start) and day_start >= 0):
+                        return self._error(400, "day_start must be a unix time")
+                return self._json(200, self._state(day_start))
             if path == "/api/hosts":
                 return self._json(200, {"hosts": self.hub.hosts_view(),
                                         "groups": self.hub.config.groups})
@@ -1756,7 +1766,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, str(exc))
 
     # ---- 看板聚合 ---------------------------------------------------
-    def _state(self) -> dict:
+    def _state(self, day_start: float | None = None) -> dict:
+        """看板和 ``ct hosts`` 用的全景。
+
+        ``day_start``（unix 秒，看的人那边今天零点）给了就多返回 ``today``：
+        从那一刻起结束的任务数，按终态分组。数在 hub 这边数，页面手里只有
+        最近 100 条，一天超过 100 个任务时从列表里数出来的是错的。
+        """
         hosts = self.hub.hosts_view()
         running = [job for host in hosts for job in host["running"]]
         queued = self.hub.with_queue_info(
@@ -1770,7 +1786,13 @@ class Handler(BaseHTTPRequestHandler):
         for job in queued:
             key = job.get("group_name") or job["host"]
             queues[key] = queues.get(key, 0) + 1
-        return {
+        # 任务区：最近离开队列的 100 条。排队的在 queued 里，不占这 100 条；
+        # 排了很久才开跑的任务创建得早，可能已经在 100 条之外，在跑的一条不能少。
+        jobs = self.hub.store.recent_jobs(limit=100)
+        listed = {job["id"] for job in jobs}
+        jobs.extend(dict(job) for job in running if job["id"] not in listed)
+        jobs.sort(key=lambda job: job.get("created") or 0, reverse=True)
+        state = {
             "server_time": now(),
             "version": __version__,
             "beszel_url": self.hub.config.beszel_url,
@@ -1779,9 +1801,12 @@ class Handler(BaseHTTPRequestHandler):
             "group_queue": queues,
             "running": running,
             "queued": queued,
-            "jobs": self.hub.with_queue_info(self.hub.store.jobs(limit=100)),
+            "jobs": jobs,
             "stats": self.hub.store.stats(),
         }
+        if day_start is not None:
+            state["today"] = self.hub.store.finished_since(day_start)
+        return state
 
 
 class HubServer(ThreadingHTTPServer):

@@ -396,6 +396,21 @@ and a client asking for a pruned id simply receives the oldest retained events.
 `status` is `pending`, `delivered`, or `failed`. Delivery state is persisted, so
 hub restarts resume pending deliveries.
 
+### 4.6 `GET /api/state` (extended)
+
+The dashboard snapshot. Besides `hosts`, `groups`, `group_queue`, `running`,
+`queued` (with the §3 queue fields) and `stats`:
+
+* `jobs` lists the 100 most recently created jobs that have left the queue
+  (running or terminal), newest first, plus every running job outside those 100
+  (a job that waited long in the queue was created early). Queued jobs are only
+  in `queued`, so a long queue never pushes finished jobs out of `jobs`.
+* `day_start=<unix seconds>` (optional) adds `today`: the number of jobs that
+  finished at or after that moment, per terminal status, for example
+  `{"succeeded": 104, "failed": 3}`. Statuses with no jobs are omitted. The
+  dashboard passes the viewer's local midnight. A value that is not a finite,
+  non-negative number is answered with `400`.
+
 ## 5. Waiting: long poll and SSE
 
 Rules for clients:
@@ -629,7 +644,7 @@ advertises the `exec_attach` and `cloudrun` capabilities.
 
 Unchanged endpoints (still supported):
 
-* `GET /api/health`, `GET /`, `GET /api/state`, `GET /api/hosts`,
+* `GET /api/health`, `GET /`, `GET /api/state` (see §4.6), `GET /api/hosts`,
   `GET /api/groups`, `GET /api/jobs`, `GET /api/jobs/<id>[/logs|/samples|
   /artifacts|/bundle]`, `GET /api/projects/<p>/commits`
 * `POST /api/hosts/heartbeat`, `POST /api/exec/claim`,

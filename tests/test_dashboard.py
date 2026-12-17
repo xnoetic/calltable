@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 import urllib.error
@@ -322,7 +323,7 @@ const out = {
     legacy: hostSummaryLine(hLegacy),
   },
   telemetry: {
-    budget: hostTelemetryHtml(hBudget, 'burst'),
+    budget: JSON.stringify(hostTelemetryRows(hBudget, 'burst')),
   },
   notices: {
     budget_queue: onDemandNoticeText(hBudget),
@@ -363,7 +364,7 @@ class DashboardHostStatusBehaviourTests(unittest.TestCase):
         blocks = [_js_block(source, "const ON_DEMAND_STATUS = {") + ";"]
         blocks += [_js_block(source, f"function {name}(") for name in (
             "fmtUsd", "onDemandStatus", "hostStatusInfo", "onDemandNoticeText",
-            "hostStateClass", "hostSummaryLine", "hostTelemetryHtml",
+            "hostStateClass", "hostSummaryLine", "hostTelemetryRows",
             "hostTagsHtml", "patchKpis", "patchAlerts")]
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "host_status_harness.js"
@@ -479,7 +480,7 @@ class DashboardJobContextTests(unittest.TestCase):
         source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
         blocks = [_js_block(source, f"function {name}(") for name in (
             "esc", "safeHttpUrl", "extractRefNumber", "refLinkHtml",
-            "drawerRefHtml", "jobSummary", "jobDescNoteHtml",
+            "drawerRefHtml", "jobSummary", "jobDescNoteHtml", "liveSince",
             "queueRowCells", "jobRowCells", "filterJobs")]
         for const_head in ("const QUEUE_HEADS = [", "const JOBS_HEADS = ["):
             start = source.index(const_head)
@@ -537,6 +538,231 @@ class DashboardJobContextTests(unittest.TestCase):
         self.assertEqual(self.out["filterByIssueNum"], 1)
         self.assertEqual(self.out["filterByPrNum"], 1)
         self.assertEqual(self.out["filterByNote"], 1)
+
+
+_LOGIC_HARNESS = r"""
+function fakeStore(initial) {
+  const data = Object.assign({}, initial || {});
+  return {
+    data: data,
+    getItem: function (key) { return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null; },
+    setItem: function (key, value) { data[key] = String(value); },
+    removeItem: function (key) { delete data[key]; },
+  };
+}
+const TOKEN_KEY = 'calltable_token';
+const FEED_SEEN_MAX = /*__FEED_SEEN_MAX__*/;
+let BOOT, window, location, history, replaced, app;
+function page(opts) {
+  BOOT = { token: opts.boot || '', beszel: '' };
+  window = { sessionStorage: fakeStore(opts.session), localStorage: fakeStore(opts.local) };
+  location = { href: opts.href || 'http://hub.example:8092/' };
+  replaced = [];
+  history = { state: null, replaceState: function (state, title, url) { replaced.push(url); } };
+  app = { feedSeen: new Set(), prevJobs: new Map(), prevHosts: new Map(), feed: [],
+          feedBooted: false, sse: 'idle' };
+}
+function setText() {}
+function renderFeed() {}
+function tickDurations() {}
+function statusMeta() { return { lvl: 'OK', lvlCls: 'lvl-ok' }; }
+function fmtClock() { return ''; }
+
+// 够 patchKeyed 用的最小 DOM。
+function fakeEl() {
+  return {
+    dataset: {}, children: [], parent: null, filled: 0,
+    get firstElementChild() { return this.children[0] || null; },
+    get nextElementSibling() {
+      const all = this.parent ? this.parent.children : [];
+      const at = all.indexOf(this);
+      return at >= 0 && at + 1 < all.length ? all[at + 1] : null;
+    },
+    insertBefore: function (node, ref) {
+      if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1);
+      node.parent = this;
+      const at = ref ? this.children.indexOf(ref) : -1;
+      if (at < 0) this.children.push(node); else this.children.splice(at, 0, node);
+      return node;
+    },
+    remove: function () {
+      if (!this.parent) return;
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      this.parent = null;
+    },
+  };
+}
+function items(keys, sigs) {
+  return keys.map(function (key) {
+    return { key: key, sig: (sigs && sigs[key]) || 'same',
+             make: fakeEl, fill: function (el) { el.filled += 1; } };
+  });
+}
+/*__BLOCKS__*/
+const out = {};
+
+// 一、令牌：地址带来的。
+page({ boot: 'url-tok', href: 'http://hub.example:8092/?x=1&token=url-tok#/job/a' });
+takeTokenFromAddress();
+out.fromAddress = { used: tok(), address: replaced, session: window.sessionStorage.data,
+                    local: window.localStorage.data };
+// 刷新之后（地址里已经没有了，页面也没再拿到）。
+page({ session: { calltable_token: 'url-tok' }, local: { calltable_token: 'typed' } });
+takeTokenFromAddress();
+out.afterReload = { used: tok(), address: replaced };
+page({ local: { calltable_token: 'typed' } });
+out.typedOnly = tok();
+// hub 不认的旧令牌：照样从地址里拿掉，什么都不存。
+page({ href: 'http://hub.example:8092/?token=stale' });
+takeTokenFromAddress();
+out.stale = { used: tok(), address: replaced, session: window.sessionStorage.data };
+// 手动输入。
+page({ boot: 'old-url', session: { calltable_token: 'old-url' }, local: { calltable_token: 'older' } });
+rememberToken('typed-new');
+const copy = function (store) { return Object.assign({}, store.data); };
+out.typed = { used: tok(), session: copy(window.sessionStorage), local: copy(window.localStorage) };
+rememberToken('');
+out.forgotten = { used: tok(), session: copy(window.sessionStorage), local: copy(window.localStorage) };
+// 存储用不了。
+page({ boot: 'url-tok' });
+window = {};
+takeTokenFromAddress();
+out.noStorage = tok();
+
+// 二、监控链接。
+page({ href: 'http://hub.example:8092/?a=1' });
+out.urls = ['https://b.example/x', '/beszel/', 'javascript:alert(1)', ' JaVaScRiPt:alert(1)',
+            'data:text/html,x', '', 'http://[bad'].map(function (u) { return safeHttpUrl(u, location.href); });
+
+// 三、签名里不带每次都变的时长。
+const queued = { id: 'job-1', project: 'p', host: 'h', slot: 'light', label: 'l', ahead: 2,
+                 queued_seconds: 10, queue: { wait_seconds: 30, runtime_seconds: 60 } };
+out.queueSigStable = queueSig(queued) === queueSig(Object.assign({}, queued, { queued_seconds: 13 }));
+out.queueSigSeesAhead = queueSig(queued) !== queueSig(Object.assign({}, queued, { ahead: 1 }));
+const running = { id: 'job-2', project: 'p', label: 'l', started: 1700000000 };
+const realNow = Date.now;
+Date.now = function () { return 1700000100000; };
+const first = hostRunItemHtml(running);
+Date.now = function () { return 1700000103000; };
+out.runItemStable = first === hostRunItemHtml(running);
+out.runItemLive = first.indexOf('data-live-start="1700000000"') >= 0;
+out.liveSince = liveSince(3);
+Date.now = realNow;
+
+// 四、按 key 更新：没变的不动，顺序跟着走，多出来的删掉。
+const box = fakeEl();
+patchKeyed(box, items(['a', 'b', 'c']));
+const a = box.children[0], b = box.children[1], c = box.children[2];
+patchKeyed(box, items(['a', 'b', 'c']));
+out.keyedUntouched = [a.filled, b.filled, c.filled];
+patchKeyed(box, items(['c', 'a', 'd'], { a: 'changed' }));
+out.keyedOrder = box.children.map(function (el) { return el.dataset.key; });
+out.keyedSameNodes = box.children[0] === c && box.children[1] === a;
+out.keyedRefilled = [a.filled, c.filled, box.children[2].filled];
+out.keyedRemoved = b.parent === null;
+
+// 五、动态的记账有上限。
+page({});
+for (let n = 0; n < 5000; n++) markSeen('k' + n);
+out.seen = { size: app.feedSeen.size, newest: app.feedSeen.has('k4999'), oldest: app.feedSeen.has('k0') };
+page({});
+const state = function (ids) {
+  return { hosts: [], queued: [], server_time: 1,
+           jobs: ids.map(function (id) { return { id: id, status: 'running', project: 'p', created: 1 }; }) };
+};
+diffFeedFromState(state(['job-a', 'job-b']));
+diffFeedFromState(state(['job-b', 'job-c']));
+out.prevJobs = Array.from(app.prevJobs.keys()).sort();
+
+// 六、今天零点。
+const start = dayStart();
+out.dayStart = { midnight: new Date(start * 1000).getHours() === 0,
+                 today: Date.now() / 1000 - start >= 0 && Date.now() / 1000 - start < 90000 };
+console.log(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node 不在 PATH 上")
+class DashboardPageLogicTests(unittest.TestCase):
+    """用 node 跑页面脚本里不碰真实 DOM 的那部分：令牌、链接、签名、记账。"""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        cap = re.search(r"const FEED_SEEN_MAX = (\d+);", source).group(1)
+        blocks = [_js_block(source, f"function {name}(") for name in (
+            "esc", "shortId", "compactId", "fmtDur", "dayStart", "readToken",
+            "writeToken", "takeTokenFromAddress", "tok", "rememberToken", "safeHttpUrl",
+            "extractRefNumber", "jobSummary", "liveSince", "patchKeyed", "hostRunItemHtml",
+            "queueSig", "markSeen",
+            "pushFeed", "diffFeedFromState")]
+        script = (_LOGIC_HARNESS.replace("/*__FEED_SEEN_MAX__*/", cap)
+                  .replace("/*__BLOCKS__*/", "\n".join(blocks)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "harness.js"
+            path.write_text(script, encoding="utf-8")
+            proc = subprocess.run([shutil.which("node"), str(path)],
+                                  capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        cls.out = json.loads(proc.stdout)
+
+    def test_token_from_the_address_is_used_then_removed_from_it(self):
+        got = self.out["fromAddress"]
+        self.assertEqual(got["used"], "url-tok")
+        # 别的参数和任务号都留着，只拿掉 token。
+        self.assertEqual(got["address"], ["/?x=1#/job/a"])
+        self.assertEqual(got["session"], {"calltable_token": "url-tok"})
+        # 地址带来的不进长期存储。
+        self.assertEqual(got["local"], {})
+
+    def test_reload_keeps_working_without_the_token_in_the_address(self):
+        self.assertEqual(self.out["afterReload"], {"used": "url-tok", "address": []})
+        self.assertEqual(self.out["typedOnly"], "typed")
+        self.assertEqual(self.out["noStorage"], "url-tok")
+
+    def test_token_the_hub_rejected_is_still_removed_from_the_address(self):
+        self.assertEqual(self.out["stale"],
+                         {"used": "", "address": ["/"], "session": {}})
+
+    def test_typed_token_replaces_the_one_from_the_address(self):
+        self.assertEqual(self.out["typed"], {
+            "used": "typed-new", "session": {"calltable_token": "typed-new"},
+            "local": {"calltable_token": "typed-new"}})
+        self.assertEqual(self.out["forgotten"],
+                         {"used": "", "session": {}, "local": {}})
+
+    def test_monitor_link_only_takes_http_addresses(self):
+        self.assertEqual(self.out["urls"], [
+            "https://b.example/x", "http://hub.example:8092/beszel/",
+            "", "", "", "", ""])
+
+    def test_live_durations_are_not_part_of_what_triggers_a_rebuild(self):
+        # 带进去的话，排队的每一行、主机卡片上的运行项每 3 秒重建一次。
+        self.assertTrue(self.out["queueSigStable"])
+        self.assertTrue(self.out["queueSigSeesAhead"])
+        self.assertTrue(self.out["runItemStable"])
+        self.assertTrue(self.out["runItemLive"])
+        self.assertEqual(self.out["liveSince"], "1700000100")
+
+    def test_keyed_update_leaves_unchanged_nodes_alone(self):
+        self.assertEqual(self.out["keyedUntouched"], [1, 1, 1])
+        self.assertEqual(self.out["keyedOrder"], ["c", "a", "d"])
+        self.assertTrue(self.out["keyedSameNodes"])
+        self.assertEqual(self.out["keyedRefilled"], [2, 1, 1])
+        self.assertTrue(self.out["keyedRemoved"])
+
+    def test_feed_bookkeeping_is_bounded(self):
+        seen = self.out["seen"]
+        self.assertLessEqual(seen["size"], 2000)
+        self.assertGreater(seen["size"], 1000)
+        self.assertTrue(seen["newest"])
+        self.assertFalse(seen["oldest"])
+        self.assertEqual(self.out["prevJobs"], ["job-b", "job-c"])
+
+    def test_today_starts_at_local_midnight(self):
+        self.assertEqual(self.out["dayStart"], {"midnight": True, "today": True})
 
 
 class DashboardRouteTests(unittest.TestCase):
@@ -632,6 +858,99 @@ class DashboardRouteTests(unittest.TestCase):
                          "https://github.com/xnoetic/calltable/pull/33")
         self.assertEqual(mine["description"], "smoke check")
         self.assertEqual(mine["note"], "optional note")
+
+
+
+class DashboardStateTests(unittest.TestCase):
+    """/api/state 里看板要的两样东西：任务区的最近任务、「今日」的计数。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        config = make_config(Path(self.tmp.name), hosts={
+            "h1": {"slots": {"heavy": 1, "light": 2}}})
+        config.raw["token"] = TOKEN
+        config.token = TOKEN
+        self.hub = Hub(config)
+        self.addCleanup(self.hub.store.close)
+        self.addCleanup(self.hub.close)
+        self.store = self.hub.store
+        self.store.seed_host("h1", {"heavy": 1, "light": 2}, [])
+        self.store.heartbeat("h1", "w1", [])
+        self.server = HubServer(("127.0.0.1", 0), Handler)
+        self.server.hub = self.hub
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _state(self, query: str = ""):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/state{query}",
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        return json.loads(urllib.request.urlopen(request, timeout=10).read())
+
+    def _submit(self, label: str, slot: str = "light") -> str:
+        return self.hub.create_job({"project": "demo", "host": "h1", "slot": slot,
+                                    "cmd": ["true"], "description": label})["id"]
+
+    def _run(self, label: str, status: str | None = "succeeded") -> str:
+        """取号并认领；``status`` 不是 None 时接着结算。"""
+        job_id = self._submit(label)
+        claimed = self.store.claim("h1", "w1")
+        self.assertEqual(claimed["id"], job_id)
+        if status is not None:
+            self.store.finish(job_id, status=status,
+                              exit_code=0 if status == "succeeded" else 1)
+        return job_id
+
+    def test_jobs_leave_out_the_queue(self):
+        # 排队的任务在 queued 里单独给；任务区的 100 条不能被它们占掉。
+        done = self._run("done")
+        self._submit("blocker", slot="heavy")
+        self.assertIsNotNone(self.store.claim("h1", "w1"))
+        for index in range(105):
+            self._submit(f"waiting-{index}", slot="heavy")
+        state = self._state()
+        self.assertEqual(len(state["queued"]), 105)
+        self.assertNotIn("queued", {job["status"] for job in state["jobs"]})
+        self.assertIn(done, [job["id"] for job in state["jobs"]])
+
+    def test_jobs_keep_a_running_job_that_was_created_long_ago(self):
+        # 排了很久才开跑的任务创建得早，会被后来的 100 条挤出去；在跑的不能少。
+        old = self._run("long-runner", status=None)
+        for index in range(101):
+            self._run(f"later-{index}")
+        state = self._state()
+        ids = [job["id"] for job in state["jobs"]]
+        self.assertIn(old, ids)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(ids), 101)
+        created = [job["created"] for job in state["jobs"]]
+        self.assertEqual(created, sorted(created, reverse=True))
+
+    def test_today_is_counted_by_the_hub_not_from_the_list(self):
+        # 一天超过 100 个任务时，页面从最近 100 条里数出来的「今日」是错的。
+        yesterday = self._run("yesterday")
+        with self.store.lock:
+            self.store.conn.execute(
+                "UPDATE jobs SET finished=finished-90000 WHERE id=?", (yesterday,))
+        for index in range(104):
+            self._run(f"ok-{index}")
+        for index in range(3):
+            self._run(f"bad-{index}", status="failed")
+        self._run("late", status="timeout")
+        day_start = time.time() - 3600
+        state = self._state(f"?day_start={day_start}")
+        self.assertEqual(state["today"], {"succeeded": 104, "failed": 3, "timeout": 1})
+        self.assertNotIn("today", self._state())
+
+    def test_bad_day_start_is_a_client_error(self):
+        for value in ("abc", "nan", "inf", "-1"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._state(f"?day_start={value}")
+            self.assertEqual(ctx.exception.code, 400, value)
+            ctx.exception.close()
 
 
 if __name__ == "__main__":

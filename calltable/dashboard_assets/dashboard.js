@@ -72,12 +72,14 @@
     return m ? '#' + m[1] : s;
   }
 
-  function safeHttpUrl(u) {
+  // 只接受 http(s) 地址。给了 base 就按它解析相对地址并返回完整地址
+  // （监控地址可以写同机反代的相对路径）；javascript: 之类的一律返回空。
+  function safeHttpUrl(u, base) {
     const s = String(u == null ? '' : u).trim();
     if (!s) return '';
     try {
-      const parsed = new URL(s);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return s;
+      const parsed = base ? new URL(s, base) : new URL(s);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return base ? parsed.href : s;
     } catch (e) {}
     return '';
   }
@@ -205,9 +207,9 @@
     return Math.round(d / 86400) + 'd前';
   }
 
-  function dayStamp(ts) {
-    const d = new Date(ts * 1000);
-    return d.getFullYear() + '/' + d.getMonth() + '/' + d.getDate();
+  // 看的人这边今天零点（unix 秒）。「今日」的数由 hub 从这一刻数起。
+  function dayStart() {
+    return Math.floor(new Date().setHours(0, 0, 0, 0) / 1000);
   }
 
   function isFailure(status) {
@@ -287,11 +289,47 @@
     try { localStorage.setItem('calltable_rail', open ? 'open' : 'collapsed'); } catch (e) {}
   }
 
-  /* ------------------------------------------------------------------- api */
-  function tok() {
-    if (BOOT.token) return BOOT.token;
-    try { return localStorage.getItem('calltable_token') || ''; } catch (e) { return ''; }
+  /* ----------------------------------------------------------------- token */
+  const TOKEN_KEY = 'calltable_token';
+
+  function readToken(area) {
+    // 隐私模式或禁用了存储时这里会抛：当作没存。
+    try { return window[area].getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
   }
+
+  function writeToken(area, value) {
+    try {
+      if (value) window[area].setItem(TOKEN_KEY, value);
+      else window[area].removeItem(TOKEN_KEY);
+    } catch (e) {}
+  }
+
+  // 地址里带来的令牌只用来启动：记在这个标签页里（刷新还能用），然后从地址栏
+  // 拿掉，截图、复制链接、加书签时不会把它带出去。
+  function takeTokenFromAddress() {
+    if (BOOT.token) writeToken('sessionStorage', BOOT.token);
+    let url;
+    try { url = new URL(location.href); } catch (e) { return; }
+    if (!url.searchParams.has('token')) return;
+    url.searchParams.delete('token');
+    try {
+      history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+    } catch (e) {}
+  }
+
+  function tok() {
+    return BOOT.token || readToken('sessionStorage') || readToken('localStorage');
+  }
+
+  // 手动输入的令牌长期记在这个浏览器里，并且盖过地址带来的那一个：
+  // 只换一处的话，刷新后用的还是旧的。空值表示忘掉。
+  function rememberToken(value) {
+    BOOT.token = '';
+    writeToken('sessionStorage', value);
+    writeToken('localStorage', value);
+  }
+
+  /* ------------------------------------------------------------------- api */
 
   function showTokenBox(focus) {
     const box = $('tokenbox');
@@ -474,9 +512,22 @@
   }
 
   /* ------------------------------------------------------------------ feed */
+  // 见过的动态只记最近这么多条。页面常开几天，不封顶就一直涨。
+  const FEED_SEEN_MAX = 2000;
+
+  function markSeen(key) {
+    app.feedSeen.add(key);
+    if (app.feedSeen.size <= FEED_SEEN_MAX) return;
+    // Set 按加入的先后遍历：从最早的删起，一次多删一些，不用每条都删。
+    for (const old of app.feedSeen) {
+      if (app.feedSeen.size <= FEED_SEEN_MAX - 200) break;
+      app.feedSeen.delete(old);
+    }
+  }
+
   function pushFeed(entry) {
     if (entry.key && app.feedSeen.has(entry.key)) return;
-    if (entry.key) app.feedSeen.add(entry.key);
+    if (entry.key) markSeen(entry.key);
     app.feed.unshift(entry);
     if (app.feed.length > 80) app.feed.length = 80;
     renderFeed();
@@ -530,7 +581,7 @@
       seed.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
       seed.forEach(function (item) {
         if (!app.feedSeen.has(item.key)) {
-          app.feedSeen.add(item.key);
+          markSeen(item.key);
           app.feed.push(item);
         }
       });
@@ -573,7 +624,8 @@
         const dur = (j.started && j.finished) ? ' (' + fmtDur(j.finished - j.started) + ')' : '';
         const summary = jobSummary(j);
         pushFeed({
-          key: 'poll:job:' + j.id + ':' + j.status,
+          // 带上开始时间：放回队列后重跑的那一次不该被当成已经报过。
+          key: 'poll:job:' + j.id + ':' + j.status + ':' + (j.started || 0),
           ts: j.finished || j.started || j.created || Date.now() / 1000,
           lvl: m.lvl, lvlCls: m.lvlCls,
           text: j.project + ' ' + compactId(j.id) + (summary ? ' · ' + summary : '') + dur,
@@ -581,6 +633,10 @@
         });
       }
       app.prevJobs.set(j.id, j.status);
+    });
+    // 只留这一轮还在的任务，否则见过的每个任务号都永远留着。
+    app.prevJobs.forEach(function (_, id) {
+      if (!byId.has(id)) app.prevJobs.delete(id);
     });
   }
 
@@ -608,24 +664,15 @@
   }
 
   /* ------------------------------------------------------------------ kpis */
-  function countToday(jobs, statuses) {
-    const today = dayStamp(Date.now() / 1000);
-    let n = 0;
-    (jobs || []).forEach(function (j) {
-      if (statuses.indexOf(j.status) < 0) return;
-      const ts = j.finished || j.created;
-      if (ts && dayStamp(ts) === today) n++;
-    });
-    return n;
-  }
-
   function patchKpis(state) {
     const hosts = state.hosts || [];
     const online = hosts.filter(function (h) { return h.online; }).length;
     const running = (state.running || []).length;
     const queued = (state.queued || []).length;
-    const okToday = countToday(state.jobs, ['succeeded']);
-    const badToday = countToday(state.jobs, ['failed', 'timeout', 'error']);
+    // 页面手里只有最近 100 条任务，一天超过 100 个时从列表里数是错的：用 hub 数的。
+    const today = state.today || {};
+    const okToday = today.succeeded || 0;
+    const badToday = (today.failed || 0) + (today.timeout || 0) + (today.error || 0);
 
     const elRun = $('kpi-running');
     setText(elRun, running);
@@ -689,16 +736,18 @@
       });
     }
 
-    if (!items.length) {
-      bar.hidden = true;
-      bar.innerHTML = '';
-      return;
+    const html = items.length
+      ? '<span class="tag ' + (severe ? 'tag-bad' : 'tag-warn') + '">' +
+        (severe ? '告警' : '注意') + '</span>' +
+        items.join('<span class="sep" aria-hidden="true">·</span>')
+      : '';
+    bar.hidden = !items.length;
+    bar.classList.toggle('is-warn', !!items.length && !severe);
+    // 里面有按钮：内容没变就不重建，否则焦点每 3 秒丢一次。
+    if (bar.dataset.sig !== html) {
+      bar.innerHTML = html;
+      bar.dataset.sig = html;
     }
-    bar.hidden = false;
-    bar.classList.toggle('is-warn', !severe);
-    bar.innerHTML = '<span class="tag ' + (severe ? 'tag-bad' : 'tag-warn') + '">' +
-      (severe ? '告警' : '注意') + '</span>' +
-      items.join('<span class="sep" aria-hidden="true">·</span>');
   }
 
   /* ----------------------------------------------------------------- hosts */
@@ -870,14 +919,13 @@
     return bits.slice(0, 2).join(' · ');
   }
 
-  function hostTelemetryHtml(host, group) {
+  function hostTelemetryRows(host, group) {
     const sys = host.system || {};
     const info = hostStatusInfo(host);
     const rows = [];
     const add = function (k, v, wide) {
       if (v == null || v === '') return;
-      rows.push('<div class="kv' + (wide ? ' wide' : '') + '"><span class="kv-k">' + esc(k) +
-        '</span><span class="kv-v">' + esc(v) + '</span></div>');
+      rows.push({ k: k, html: esc(v), wide: !!wide });
     };
     if (host.on_demand) {
       const cr = host.cloudrun || null;
@@ -911,7 +959,7 @@
     if ((host.labels || []).length) add('标签', host.labels.join(', '), true);
     if (host.note) add('备注', host.note, true);
     if (!rows.length) add('状态', info.shortLabel);
-    return rows.join('');
+    return rows;
   }
 
   function hostTagsHtml(host, group, inModal) {
@@ -946,14 +994,15 @@
   }
 
   function hostRunItemHtml(j) {
-    const dur = j.started ? fmtDur(Date.now() / 1000 - j.started) : '–';
+    // 时长不写在这里：这段 HTML 同时是签名，带上它就每 3 秒重建一次按钮。
     const summary = jobSummary(j);
     return '<button type="button" class="host-run-btn" data-open-job="' + esc(j.id) + '" title="' +
       esc(j.id + (summary ? ' · ' + summary : '')) + '">' +
       '<span class="host-run-id">' + esc(compactId(j.id)) + '</span>' +
       '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
       '<span class="host-run-lbl">' + esc(summary) + '</span>' +
-      '<span class="host-run-dur num" data-live-start="' + esc(j.started || '') + '">' + esc(dur) + '</span>' +
+      '<span class="host-run-dur num" data-live-start="' + esc(j.started || '') + '">' +
+        (j.started ? '' : '–') + '</span>' +
       '</button>';
   }
 
@@ -1011,68 +1060,76 @@
     });
     const sys = host.system || {};
 
-    const secs = [];
+    function block(key, cls, html, after) {
+      const banner = cls.indexOf('banner') === 0;
+      return {
+        key: key,
+        sig: cls + '|' + html,
+        make: function () {
+          const el = document.createElement(banner ? 'div' : 'section');
+          if (banner) el.style.marginTop = '0';
+          return el;
+        },
+        fill: function (el) { el.className = cls; el.innerHTML = html; if (after) after(el); },
+      };
+    }
+
+    const blocks = [];
     const odNotice = onDemandNoticeText(host);
     if (odNotice) {
-      const bannerCls = info.bannerTone === 'muted' ? 'banner-alert is-muted' : 'banner-alert is-warn';
-      secs.push('<div class="banner ' + bannerCls + '" style="margin-top:0"><span class="tag ' +
-        esc(info.tagCls || 'tag-warn') + '">' + esc(info.tag || info.shortLabel) + '</span>' +
-        '<span class="alert-item">' + esc(odNotice) + '</span></div>');
+      blocks.push(block('notice',
+        'banner ' + (info.bannerTone === 'muted' ? 'banner-alert is-muted' : 'banner-alert is-warn'),
+        '<span class="tag ' + esc(info.tagCls || 'tag-warn') + '">' + esc(info.tag || info.shortLabel) + '</span>' +
+        '<span class="alert-item">' + esc(odNotice) + '</span>'));
     }
     if (host.disk_low && sys.disk_reason) {
-      secs.push('<div class="banner banner-alert" style="margin-top:0"><span class="tag tag-bad">盘紧</span>' +
-        '<span class="alert-item">' + esc(sys.disk_reason) + '</span></div>');
+      blocks.push(block('disk', 'banner banner-alert',
+        '<span class="tag tag-bad">盘紧</span><span class="alert-item">' + esc(sys.disk_reason) + '</span>'));
     }
 
-    secs.push(
-      '<section class="modal-sec">' +
-        '<div class="modal-sec-head"><span>槽位</span><span class="mono">' +
-          esc(Object.keys(host.slots || {}).length) + ' 组</span></div>' +
-        '<div class="slot-rows" style="margin-top:0">' + hostSlotRowsHtml(host, 0) + '</div>' +
-      '</section>'
-    );
+    blocks.push(block('slots', 'modal-sec',
+      '<div class="modal-sec-head"><span>槽位</span><span class="mono">' +
+        esc(Object.keys(host.slots || {}).length) + ' 组</span></div>' +
+      '<div class="slot-rows" style="margin-top:0">' + hostSlotRowsHtml(host, 0) + '</div>'));
 
-    secs.push(
-      '<section class="modal-sec">' +
-        '<div class="modal-sec-head"><span>运行中</span><span class="mono">' + esc(runs.length) + '</span></div>' +
-        (runs.length
-          ? '<div class="modal-runs">' + runs.map(hostRunItemHtml).join('') + '</div>'
-          : '<div class="kv-k">无运行中任务</div>') +
-      '</section>'
-    );
+    blocks.push(block('runs', 'modal-sec',
+      '<div class="modal-sec-head"><span>运行中</span><span class="mono">' + esc(runs.length) + '</span></div>' +
+      (runs.length
+        ? '<div class="modal-runs">' + runs.map(hostRunItemHtml).join('') + '</div>'
+        : '<div class="kv-k">无运行中任务</div>')));
 
     if (queuedForHost.length) {
-      secs.push(
-        '<section class="modal-sec">' +
-          '<div class="modal-sec-head"><span>排队中</span><span class="mono">' + esc(queuedForHost.length) + '</span></div>' +
-          '<div class="modal-runs">' + queuedForHost.map(function (j) {
-            const summary = jobSummary(j);
-            return '<button type="button" class="host-run-btn" style="border-left-color:var(--warn)" data-open-job="' +
-              esc(j.id) + '" title="' + esc(j.id + (summary ? ' · ' + summary : '')) + '">' +
-              '<span class="host-run-id" style="color:var(--warn)">' + esc(compactId(j.id)) + '</span>' +
-              '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
-              '<span class="host-run-lbl">' + esc(summary) + '</span>' +
-              '<span class="host-run-dur num">' + esc(fmtDur(j.queued_seconds)) + '</span>' +
-              '</button>';
-          }).join('') + '</div>' +
-        '</section>'
-      );
+      // 已等时长同样不进签名：按任务号记下起点，建好之后填进去。
+      const since = {};
+      queuedForHost.forEach(function (j) { since[j.id] = liveSince(j.queued_seconds); });
+      blocks.push(block('queued', 'modal-sec',
+        '<div class="modal-sec-head"><span>排队中</span><span class="mono">' + esc(queuedForHost.length) + '</span></div>' +
+        '<div class="modal-runs">' + queuedForHost.map(function (j) {
+          const summary = jobSummary(j);
+          return '<button type="button" class="host-run-btn" style="border-left-color:var(--warn)" data-open-job="' +
+            esc(j.id) + '" title="' + esc(j.id + (summary ? ' · ' + summary : '')) + '">' +
+            '<span class="host-run-id" style="color:var(--warn)">' + esc(compactId(j.id)) + '</span>' +
+            '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
+            '<span class="host-run-lbl">' + esc(summary) + '</span>' +
+            '<span class="host-run-dur num" data-wait-for="' + esc(j.id) + '"></span>' +
+            '</button>';
+        }).join('') + '</div>',
+        function (el) {
+          el.querySelectorAll('[data-wait-for]').forEach(function (span) {
+            span.dataset.liveStart = since[span.dataset.waitFor] || '';
+          });
+        }));
     }
 
-    secs.push(
-      '<section class="modal-sec">' +
-        '<div class="modal-sec-head"><span>' + (host.on_demand ? '主机信息' : '系统遥测') + '</span><span class="mono">' +
-          esc(info.shortLabel) + '</span></div>' +
-        '<div class="modal-kv-grid">' + hostTelemetryHtml(host, group) + '</div>' +
-      '</section>'
-    );
+    // 遥测的外框不变，里面按行更新：心跳时间每次都在变，别的行不该跟着动。
+    blocks.push(block('telemetry', 'modal-sec',
+      '<div class="modal-sec-head"><span>' + (host.on_demand ? '主机信息' : '系统遥测') + '</span><span class="mono">' +
+        esc(info.shortLabel) + '</span></div>' +
+      '<div class="modal-kv-grid"></div>'));
 
     const body = $('hm-body');
-    const html = secs.join('');
-    if (body.dataset.sig !== html) {
-      body.innerHTML = html;
-      body.dataset.sig = html;
-    }
+    patchKeyed(body, blocks);
+    patchKv(body.querySelector('[data-key="telemetry"] .modal-kv-grid'), hostTelemetryRows(host, group));
   }
 
   function openHostModal(hostName) {
@@ -1168,6 +1225,7 @@
       if (runsEl.dataset.sig !== runsHtml) {
         runsEl.innerHTML = runsHtml;
         runsEl.dataset.sig = runsHtml;
+        tickDurations(runsEl);
       }
 
       setText(card.querySelector('.host-foot-sum'), hostSummaryLine(host));
@@ -1236,7 +1294,8 @@
       '<td class="c-ref">' + refLinkHtml(job.issue_url, 'Issue') + '</td>' +
       '<td class="c-ref">' + refLinkHtml(job.pr_url, 'PR') + '</td>' +
       '<td class="c-desc">' + jobDescNoteHtml(job) + '</td>' +
-      '<td class="c-wait num">' + esc(fmtDur(job.queued_seconds)) + ' · ' + esc(ahead) + '</td>' +
+      '<td class="c-wait num"><span data-live-start="' + liveSince(job.queued_seconds) + '">' +
+        esc(fmtDur(job.queued_seconds)) + '</span> · ' + esc(ahead) + '</td>' +
       '<td class="c-est num">' + esc(fmtEst(q.wait_seconds)) + '</td>' +
       '<td class="c-est num">' + esc(fmtEst(q.runtime_seconds)) + '</td>';
   }
@@ -1353,8 +1412,9 @@
   ];
 
   function queueSig(j) {
+    // 已等时长不在里面：它每次都变，由 tickDurations 原地更新。
     const q = j.queue || {};
-    return [j.id, j.project, j.host, j.slot, j.queued_seconds, j.ahead,
+    return [j.id, j.project, j.host, j.slot, j.ahead,
       q.wait_seconds, q.runtime_seconds, j.issue_url, j.pr_url,
       j.description, j.note, j.label].join('|');
   }
@@ -1502,9 +1562,8 @@
     }).join('');
   }
 
-  function kvHtml(k, vHtml, wide) {
-    return '<div class="kv' + (wide ? ' wide' : '') + '"><span class="kv-k">' + esc(k) +
-      '</span><span class="kv-v">' + vHtml + '</span></div>';
+  function kvRow(k, vHtml, wide) {
+    return { k: k, html: vHtml, wide: !!wide };
   }
 
   function renderDrawerActions(el, job) {
@@ -1612,21 +1671,21 @@
     setText(el.querySelector('[data-role="meta-sum"]'), sumBits.join(' · ') || '–');
 
     const rows = [];
-    rows.push(kvHtml('项目', esc(job.project || '–')));
-    rows.push(kvHtml('主机 / 槽位', esc(job.host || '–') + ' / ' + esc(job.slot || '–')));
-    rows.push(kvHtml('提交人', esc(job.submitter || '–') +
+    rows.push(kvRow('项目', esc(job.project || '–')));
+    rows.push(kvRow('主机 / 槽位', esc(job.host || '–') + ' / ' + esc(job.slot || '–')));
+    rows.push(kvRow('提交人', esc(job.submitter || '–') +
       (job.agent ? ' <span class="tag">' + esc(job.agent) + '</span>' : '')));
-    rows.push(kvHtml('锁', esc(((job.locks_display || job.locks || []).join(', ')) || '–')));
-    rows.push(kvHtml('Issue', drawerRefHtml(job.issue_url), Boolean(job.issue_url)));
-    rows.push(kvHtml('PR', drawerRefHtml(job.pr_url), Boolean(job.pr_url)));
-    rows.push(kvHtml('任务说明', esc(job.description || '–'),
+    rows.push(kvRow('锁', esc(((job.locks_display || job.locks || []).join(', ')) || '–')));
+    rows.push(kvRow('Issue', drawerRefHtml(job.issue_url), Boolean(job.issue_url)));
+    rows.push(kvRow('PR', drawerRefHtml(job.pr_url), Boolean(job.pr_url)));
+    rows.push(kvRow('任务说明', esc(job.description || '–'),
       Boolean(job.description && job.description.length > 24)));
-    rows.push(kvHtml('备注', esc(job.note || '–'),
+    rows.push(kvRow('备注', esc(job.note || '–'),
       Boolean(job.note && job.note.length > 24)));
     if (job.label && job.label !== job.note) {
-      rows.push(kvHtml('旧标签', esc(job.label)));
+      rows.push(kvRow('旧标签', esc(job.label)));
     }
-    rows.push(kvHtml('SHA', esc(job.sha || '–') +
+    rows.push(kvRow('SHA', esc(job.sha || '–') +
       (job.dirty ? ' <span class="tag tag-warn">dirty</span>' : ''), true));
 
     let baseText = '–';
@@ -1635,33 +1694,28 @@
         (job.base_sha && job.dirty ? ' <span class="tag">baseline ' +
           esc((job.base_sha || '–').slice(0, 12)) + '</span>' : '');
     }
-    rows.push(kvHtml('基线', baseText, true));
+    rows.push(kvRow('基线', baseText, true));
     if (job.status === 'queued') {
-      rows.push(kvHtml('排位', esc(fmtDur(job.queued_seconds)) + ' · 前 ' +
+      rows.push(kvRow('排位', esc(fmtDur(job.queued_seconds)) + ' · 前 ' +
         (job.ahead == null ? '–' : job.ahead)));
-      rows.push(kvHtml('预计等待', esc(fmtEst((job.queue || {}).wait_seconds))));
-      rows.push(kvHtml('预计耗时', esc(fmtEst((job.queue || {}).runtime_seconds))));
+      rows.push(kvRow('预计等待', esc(fmtEst((job.queue || {}).wait_seconds))));
+      rows.push(kvRow('预计耗时', esc(fmtEst((job.queue || {}).runtime_seconds))));
     }
-    if (job.hold_seconds) rows.push(kvHtml('租约', esc(fmtDur(job.hold_seconds))));
-    rows.push(kvHtml('创建', esc(fmtTime(job.created))));
-    rows.push(kvHtml('开始', esc(fmtTime(job.started))));
-    rows.push(kvHtml('耗时', esc(fmtDur(dur))));
-    rows.push(kvHtml('超时', esc(fmtDur(job.timeout))));
-    if (job.exit_code != null) rows.push(kvHtml('退出码', esc(job.exit_code)));
-    rows.push(kvHtml('CPU', (job.cpu_total_sec || 0).toFixed(2) + 's / ' +
+    if (job.hold_seconds) rows.push(kvRow('租约', esc(fmtDur(job.hold_seconds))));
+    rows.push(kvRow('创建', esc(fmtTime(job.created))));
+    rows.push(kvRow('开始', esc(fmtTime(job.started))));
+    rows.push(kvRow('耗时', esc(fmtDur(dur))));
+    rows.push(kvRow('超时', esc(fmtDur(job.timeout))));
+    if (job.exit_code != null) rows.push(kvRow('退出码', esc(job.exit_code)));
+    rows.push(kvRow('CPU', (job.cpu_total_sec || 0).toFixed(2) + 's / ' +
       (job.cpu_peak_cores || 0).toFixed(2) + 'c'));
-    rows.push(kvHtml('内存峰值', esc(fmtBytes(job.mem_peak))));
-    rows.push(kvHtml('命令', '<div class="meta-cmd">' +
+    rows.push(kvRow('内存峰值', esc(fmtBytes(job.mem_peak))));
+    rows.push(kvRow('命令', '<div class="meta-cmd">' +
       esc((job.cmd || []).join(' ') || '–') + '</div>', true));
-    if (job.requeue_note) rows.push(kvHtml('放回队列', esc(job.requeue_note), true));
-    if (job.error) rows.push(kvHtml('错误', '<span style="color:var(--bad)">' + esc(job.error) + '</span>', true));
+    if (job.requeue_note) rows.push(kvRow('放回队列', esc(job.requeue_note), true));
+    if (job.error) rows.push(kvRow('错误', '<span style="color:var(--bad)">' + esc(job.error) + '</span>', true));
 
-    const metaEl = el.querySelector('[data-role="meta"]');
-    const metaHtml = rows.join('');
-    if (metaEl.dataset.sig !== metaHtml) {
-      metaEl.innerHTML = metaHtml;
-      metaEl.dataset.sig = metaHtml;
-    }
+    patchKv(el.querySelector('[data-role="meta"]'), rows);
 
     const arts = job.artifacts || [];
     const hooks = job.webhook_deliveries || [];
@@ -2039,7 +2093,7 @@
   function refreshState() {
     if (app.pollBusy) return;
     app.pollBusy = true;
-    api('/api/state')
+    api('/api/state?day_start=' + dayStart())
       .then(function (r) { return r.json(); })
       .then(function (state) {
         app.hadData = true;
@@ -2086,12 +2140,64 @@
       .then(function () { app.pollBusy = false; });
   }
 
-  function tickDurations() {
+  // 每秒都在变的时长不写进 HTML（那样签名每次都不同，整块跟着重建），
+  // 只留起点，由这里原地改文字。刚插入的节点传 root 立刻填一次。
+  function tickDurations(root) {
     const nowSec = Date.now() / 1000;
-    document.querySelectorAll('[data-live-start]').forEach(function (el) {
+    (root || document).querySelectorAll('[data-live-start]').forEach(function (el) {
       const s = Number(el.dataset.liveStart);
       if (s > 0) setText(el, fmtDur(nowSec - s));
     });
+  }
+
+  // 已经等了 seconds 秒的起点，按本机时钟算：之后由 tickDurations 接着走。
+  function liveSince(seconds) {
+    return (Date.now() / 1000 - (Number(seconds) || 0)).toFixed(0);
+  }
+
+  // 按 key 更新一组子节点：只有签名变了的那一个才重建，其余原样留着。
+  // 整块 innerHTML 的话，心跳时间、耗时每 3 秒变一次，里面的按钮跟着全部重建，
+  // 键盘焦点和选中的文字都保不住，正好落在重建瞬间的点击也会落空。
+  // items: [{ key, sig, make(), fill(el) }]
+  function patchKeyed(box, items) {
+    const have = new Map();
+    Array.from(box.children).forEach(function (el) {
+      if (el.dataset.key != null) have.set(el.dataset.key, el); else el.remove();
+    });
+    let cursor = box.firstElementChild;
+    items.forEach(function (item) {
+      let el = have.get(item.key);
+      if (el) have.delete(item.key);
+      else { el = item.make(); el.dataset.key = item.key; }
+      if (el !== cursor) box.insertBefore(el, cursor);
+      cursor = el.nextElementSibling;
+      if (el.dataset.sig !== item.sig) {
+        item.fill(el);
+        el.dataset.sig = item.sig;
+        tickDurations(el);
+      }
+    });
+    have.forEach(function (el) { el.remove(); });
+  }
+
+  // 键值栏：rows 是 [{ k, html, wide }]，按标签对行。
+  function patchKv(box, rows) {
+    patchKeyed(box, rows.map(function (row) {
+      return {
+        key: row.k,
+        sig: (row.wide ? 'w|' : '|') + row.html,
+        make: function () {
+          const el = document.createElement('div');
+          el.innerHTML = '<span class="kv-k"></span><span class="kv-v"></span>';
+          setText(el.firstChild, row.k);
+          return el;
+        },
+        fill: function (el) {
+          el.className = 'kv' + (row.wide ? ' wide' : '');
+          el.lastChild.innerHTML = row.html;
+        },
+      };
+    }));
   }
 
   function applyHash() {
@@ -2112,14 +2218,16 @@
 
   /* ------------------------------------------------------------------ boot */
   function boot() {
+    takeTokenFromAddress();
     applyTheme(currentThemePref());
     try {
       applyRail(localStorage.getItem('calltable_rail') !== 'collapsed');
     } catch (e) { applyRail(true); }
 
-    if (BOOT.beszel) {
+    const monitor = safeHttpUrl(BOOT.beszel, location.href);
+    if (monitor) {
       const b = $('beszel');
-      if (b) { b.href = BOOT.beszel; b.hidden = false; }
+      if (b) { b.href = monitor; b.hidden = false; }
     }
 
     $('hosts').innerHTML = '<div class="skel-line"></div>';
@@ -2138,8 +2246,7 @@
     $('token-close').addEventListener('click', hideTokenBox);
     $('tokenbox').addEventListener('submit', function (e) {
       e.preventDefault();
-      const val = ($('tokeninput').value || '').trim();
-      try { localStorage.setItem('calltable_token', val); } catch (err) {}
+      rememberToken(($('tokeninput').value || '').trim());
       location.reload();
     });
 

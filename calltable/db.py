@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created);
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host, status);
+CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created);
+CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished);
 
 CREATE TABLE IF NOT EXISTS logs (
     job_id TEXT NOT NULL,
@@ -835,6 +837,27 @@ class Store:
         with self.lock:
             rows = self.conn.execute(sql, args).fetchall()
         return [self._job_row(r) for r in rows]
+
+    def recent_jobs(self, limit: int = 100) -> list[dict]:
+        """最近创建的、已经离开队列的任务（在跑的和结束的），新的在前。
+
+        排队中的任务另用 ``jobs(status="queued")`` 取；混在一起取的话，
+        队列一长，这 ``limit`` 条里就全是排队的。
+        """
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM jobs WHERE status!='queued' "
+                "ORDER BY created DESC LIMIT ?", (int(limit),)).fetchall()
+        return [self._job_row(r) for r in rows]
+
+    def finished_since(self, since: float) -> dict[str, int]:
+        """``since`` 之后结束的任务数，按终态分组（没有的状态不出现）。"""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs WHERE finished>=? "
+                "AND status IN ('succeeded','failed','cancelled','timeout','error') "
+                "GROUP BY status", (float(since),)).fetchall()
+        return {r["status"]: r["n"] for r in rows}
 
     # ------------------------------------------------------------ 队列可见性
     def _lock_key_set(self, locks: list[str], host: str) -> set[str]:
