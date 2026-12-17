@@ -1332,6 +1332,20 @@
     return tpl.content.firstElementChild;
   }
 
+  // 行签名变了时只换内容变了的格子。排队行的预计等待每次刷新都在变，
+  // 整行重建的话任务号按钮也跟着换掉，按下鼠标后刚好赶上刷新的点击会落空。
+  function patchCells(tr, html) {
+    const fresh = Array.from(mkTr(html).children);
+    if (fresh.length !== tr.children.length) {
+      tr.replaceChildren.apply(tr, fresh);
+      return;
+    }
+    fresh.forEach(function (td, i) {
+      const cur = tr.children[i];
+      if (cur.outerHTML !== td.outerHTML) tr.replaceChild(td, cur);
+    });
+  }
+
   function patchTableRows(tbody, list, sigFn, cellsFn, colSpan) {
     const existing = new Map();
     let drawerTr = null;
@@ -1360,7 +1374,7 @@
         existing.delete(job.id);
         if (tr.dataset.sig !== sig) {
           const prevSt = tr.dataset.status;
-          tr.replaceChildren.apply(tr, Array.from(mkTr(cellsFn(job)).childNodes));
+          patchCells(tr, cellsFn(job));
           tr.dataset.sig = sig;
           tr.dataset.status = job.status || '';
           tr.classList.toggle('is-open', app.openJobId === job.id);
