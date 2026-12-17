@@ -241,12 +241,12 @@ class RecoveryTests(unittest.TestCase):
             f"job: {job}\n"
             f"executor log:\n{tail(getattr(cls, 'exec_log_path', ''))}")
 
-    def _submit(self, label: str, command: list[str]) -> str:
+    def _submit(self, description: str, command: list[str]) -> str:
         cli = subprocess.run(
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "testhost",
              "--project", "demo", "--repo", str(self.repo),
-             "--label", label, "--detach", "--", *command],
+             "--description", description, "--detach", "--", *command],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=120)
         self.assertEqual(cli.returncode, 0, cli.stderr)

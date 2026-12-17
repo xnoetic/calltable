@@ -13,6 +13,7 @@
 /* @contrast --line-2 --panel 3 */
 /* @contrast --ok --panel 4.5 */
 /* @contrast --run --panel 4.5 */
+/* @contrast --run --panel-2 4.5 */
 /* @contrast --warn --panel 4.5 */
 /* @contrast --bad --panel 4.5 */
 /* @contrast --muted-st --panel 4.5 */
@@ -1100,14 +1101,81 @@ table.tbl tbody tr.job-row.row-flash td { animation: rowFlash 700ms var(--ease-o
 tr.job-row.is-open .id-caret { transform: rotate(90deg); color: var(--accent); }
 .c-proj { color: var(--ink); font-weight: 500; }
 .c-host { font-family: var(--mono); font-size: 12px; }
-.c-lbl {
+.c-ref {
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ref-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 5px;
+  margin: -2px -5px;
+  border-radius: var(--r-xs);
+  color: var(--run);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 120ms var(--ease-out-expo), color 120ms var(--ease-out-expo);
+}
+.ref-link:hover {
+  background: var(--run-bg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.ref-empty { color: var(--ink-3); }
+table.tbl tbody tr.job-row td.c-desc,
+.c-desc {
   white-space: normal;
-  max-width: 300px;
-  min-width: 110px;
+  max-width: 280px;
+  min-width: 120px;
   color: var(--ink-2);
 }
-th.c-est + th.c-lbl,
-td.c-est + td.c-lbl { padding-left: 16px; }
+.cell-desc {
+  white-space: normal;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cell-note {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+.cell-desc + .cell-note { margin-top: 2px; }
+.note-k {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 10px;
+  line-height: 1.5;
+  vertical-align: 1px;
+}
+.drawer-ref-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--run);
+  text-decoration: none;
+}
+.drawer-ref-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+.drawer-ref-num { font-weight: 600; }
+.drawer-ref-url { color: var(--ink-2); font-size: 11px; overflow-wrap: anywhere; }
 .c-dur, .c-est, .c-wait {
   font-family: var(--mono);
   font-size: 12px;
@@ -1546,8 +1614,9 @@ pre.log:empty::before { content: "暂无输出"; color: var(--term-dim); }
   .workspace { padding: 12px 12px 20px; gap: 12px; }
   .hosts-grid { grid-template-columns: minmax(0, 1fr); }
   .c-host, .c-status, .c-est { display: none; }
-  .mob-st { display: inline-flex; }
-  .c-lbl { max-width: 180px; min-width: 70px; }
+  .mob-st { display: block; margin-top: 3px; }
+  table.tbl tbody tr.job-row td.c-desc,
+  .c-desc { max-width: 180px; min-width: 80px; }
   .search-box input { width: 96px; }
   .footbar { padding: 4px 12px; }
 }
@@ -1555,7 +1624,10 @@ pre.log:empty::before { content: "暂无输出"; color: var(--term-dim); }
 @media (max-width: 520px) {
   .topbar-right { flex-direction: column; align-items: stretch; gap: 7px; }
   .top-actions { justify-content: flex-end; }
-  .c-lbl { display: none; }
+  table.tbl thead th,
+  table.tbl tbody tr.job-row td { padding: 7px 7px; }
+  table.tbl tbody tr.job-row td.c-desc,
+  .c-desc { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

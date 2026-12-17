@@ -167,7 +167,9 @@ class IntegrationExampleTests(unittest.TestCase):
             "type": "job.finished", "duration_seconds": 12.5,
             "job": {"id": "job-1", "project": "demo", "host": "runner-a",
                     "slot": "light", "status": "succeeded", "exit_code": 0,
-                    "label": "gate"},
+                    "issue_url": "https://github.com/org/demo/issues/31",
+                    "pr_url": "https://github.com/org/demo/pull/33",
+                    "note": "rerun"},
         }).encode()
         timestamp = int(time.time())
         signature = w.sign(SECRET, "msg_fwd", timestamp, body)
@@ -177,6 +179,9 @@ class IntegrationExampleTests(unittest.TestCase):
         self.assertIn("job.finished", text)
         self.assertIn("demo@runner-a", text)
         self.assertIn("succeeded", text)
+        self.assertIn("issue=https://github.com/org/demo/issues/31", text)
+        self.assertIn("pr=https://github.com/org/demo/pull/33", text)
+        self.assertIn("note=rerun", text)
 
 
 class DispatcherTests(unittest.TestCase):
@@ -214,7 +219,7 @@ class DispatcherTests(unittest.TestCase):
 
     def _job(self, hub, **kw):
         defaults = dict(project="demo", host="h1", slot="light", locks=[],
-                        cmd=["true"])
+                        cmd=["true"], description="webhook test")
         defaults.update(kw)
         return hub.create_job(defaults)
 
@@ -428,7 +433,8 @@ class DispatcherTests(unittest.TestCase):
         try:
             with self.assertRaises(ValueError) as ctx:
                 hub.create_job({"project": "demo", "host": "h1",
-                                "cmd": ["true"], "webhooks": [self.receiver.url]})
+                                "cmd": ["true"], "description": "no secret",
+                                "webhooks": [self.receiver.url]})
             self.assertIn("webhook", str(ctx.exception))
         finally:
             hub.close()
@@ -439,12 +445,13 @@ class DispatcherTests(unittest.TestCase):
         try:
             with self.assertRaises(ValueError):
                 hub.create_job({"project": "demo", "host": "h1",
-                                "cmd": ["true"],
+                                "cmd": ["true"], "description": "bad url",
                                 "webhooks": ["file:///etc/passwd"]})
             too_many = [f"https://example.com/{i}" for i in range(11)]
             with self.assertRaises(ValueError):
                 hub.create_job({"project": "demo", "host": "h1",
-                                "cmd": ["true"], "webhooks": too_many})
+                                "cmd": ["true"], "description": "too many",
+                                "webhooks": too_many})
         finally:
             hub.close()
             hub.store.close()

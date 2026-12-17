@@ -34,7 +34,8 @@ from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
 from .util import (MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
                    artifact_pattern_problem, iso, json_dumps, now,
-                   parse_duration, valid_project_name, version_tuple)
+                   parse_duration, validate_job_metadata, valid_project_name,
+                   version_tuple)
 from .webhooks import (WebhookDispatcher, deliveries_for_display,
                        validate_url)
 
@@ -59,7 +60,7 @@ IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                 "idempotency", "queue_hold", "exec_attach", "cloudrun",
-                "base_check"]
+                "base_check", "job_context"]
 
 
 class BaseNotMerged(ValueError):
@@ -457,6 +458,13 @@ class Hub:
         self._check_base_merged(project, str(body.get("sha") or ""),
                                 str(body.get("base_ref") or ""),
                                 str(body.get("base_ref_sha") or ""))
+        meta = validate_job_metadata(
+            issue_url=body.get("issue_url"),
+            pr_url=body.get("pr_url"),
+            description=body.get("description"),
+            note=body.get("note"),
+            label=body.get("label"),
+            require_context=True)
         webhooks = self._job_webhooks(body)
         hold_seconds = self._job_hold_seconds(body)
         artifact_patterns = self._job_artifact_patterns(body)
@@ -466,14 +474,18 @@ class Hub:
             tree_sha=str(body.get("tree_sha") or "").strip(),
             base_ref=str(body.get("base_ref") or ""),
             dirty=bool(body.get("dirty")), slot=slot, locks=locks,
-            timeout=timeout, label=str(body.get("label") or ""),
-            artifact_patterns=artifact_patterns)
+            timeout=timeout, issue_url=meta["issue_url"],
+            pr_url=meta["pr_url"], description=meta["description"],
+            note=meta["note"], artifact_patterns=artifact_patterns)
         job = self.store.create_job(
             project=project, host=host, slot=slot, locks=locks, cmd=cmd,
             profile=(profile.name if profile else ""),
             submitter=str(body.get("submitter") or ""),
             agent=str(body.get("agent") or ""),
-            label=str(body.get("label") or ""),
+            issue_url=meta["issue_url"],
+            pr_url=meta["pr_url"],
+            description=meta["description"],
+            note=meta["note"],
             sha=str(body.get("sha") or ""),
             base_ref=str(body.get("base_ref") or ""),
             base_ref_sha=str(body.get("base_ref_sha") or ""),
@@ -639,7 +651,8 @@ class Hub:
                          cmd: list[str], sha: str, tree_sha: str,
                          base_ref: str, dirty: bool,
                          slot: str, locks: list[str], timeout: int,
-                         label: str,
+                         issue_url: str, pr_url: str, description: str,
+                         note: str,
                          artifact_patterns: list[str] | None = None
                          ) -> dict | None:
         key = str(body.get("idempotency_key") or "").strip()
@@ -661,7 +674,8 @@ class Hub:
         fingerprint = submission_fingerprint(
             project=project, host=host, cmd=list(cmd), base_ref=base_ref,
             dirty=bool(dirty), code_identity=code_identity, slot=slot,
-            locks=list(locks), timeout=timeout, label=label, **extra)
+            locks=list(locks), timeout=timeout, issue_url=issue_url,
+            pr_url=pr_url, description=description, note=note, **extra)
         return {"key": key, "fingerprint": fingerprint,
                 "window": self.config.idempotency_window_seconds}
 

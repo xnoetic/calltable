@@ -537,6 +537,7 @@ class SubmitWithDeclarationTests(unittest.TestCase):
         code, out, err = run_cli("--config", str(self.config.path),
                                  "--hub", self.url, "--token", TOKEN,
                                  "--repo", str(repo), "--no-base-ref",
+                                 "--description", "repoconf submit test",
                                  "--detach", *argv)
         self.assertEqual(code, 0, out + err)
         job_id = next(line.split()[1] for line in out.splitlines()
@@ -599,6 +600,7 @@ class SubmitWithDeclarationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.hub.create_job({"project": "demo", "host": "h1",
                                  "cmd": ["true"],
+                                 "description": "escaping artifacts",
                                  "client_version": "0.3.0",
                                  "artifact_patterns": ["../secret"]})
 

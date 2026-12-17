@@ -236,13 +236,13 @@ class EndToEndM1Tests(unittest.TestCase):
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=timeout)
 
-    def _submit(self, *extra, label="", command=None, wait=False):
+    def _submit(self, *extra, description="", command=None, wait=False):
         command = command or [sys.executable.replace("\\", "/"), "-c",
                               "print('m1-ok')"]
         args = ["run", "--host", "testhost", "--project", "demo",
                 "--repo", str(self.repo)]
-        if label:
-            args += ["--label", label]
+        if description:
+            args += ["--description", description]
         if wait:
             args.append("--wait")
         args += list(extra)
@@ -291,6 +291,7 @@ class EndToEndM1Tests(unittest.TestCase):
             data=json.dumps({
                 "project": "demo", "host": "idlehost",
                 "client_version": "0.2.0", "slot": "light",
+                "description": "legacy payload check",
                 "cmd": ["true"], "sha": ""}).encode(),
             method="POST",
             headers={"Authorization": f"Bearer {TOKEN}",
@@ -316,7 +317,8 @@ class EndToEndM1Tests(unittest.TestCase):
         """0.2 执行器的请求形状（heartbeat/claim/finish）在新 hub 上照常工作。"""
         created = self._api("/api/jobs", method="POST", body={
             "project": "demo", "host": "idlehost", "client_version": "0.2.0",
-            "slot": "light", "cmd": ["true"], "sha": ""})
+            "slot": "light", "description": "old executor protocol",
+            "cmd": ["true"], "sha": ""})
         self.assertEqual(created["status"], "queued")
 
         heartbeat = self._api("/api/hosts/heartbeat", method="POST", body={
@@ -345,7 +347,7 @@ class EndToEndM1Tests(unittest.TestCase):
         receiver = Receiver()
         try:
             result = self._submit("--notify", receiver.url, "--detach",
-                                  label="receipt")
+                                  description="receipt")
             self.assertEqual(result.returncode, 0, result.stderr)
             job_id = job_id_from(result.stdout)
             self.assertIn(f"queued {job_id}", result.stdout)
@@ -402,7 +404,7 @@ class EndToEndM1Tests(unittest.TestCase):
         receiver = Receiver(fail_started=2)
         try:
             result = self._submit("--notify", receiver.url, "--detach",
-                                  label="retry")
+                                  description="retry")
             self.assertEqual(result.returncode, 0, result.stderr)
             job_id = job_id_from(result.stdout)
             self._wait_status(job_id, ("succeeded", "failed"), timeout=60)
@@ -439,20 +441,20 @@ class EndToEndM1Tests(unittest.TestCase):
     # ------------------------------------------------------------ 预计时间
     def test_eta_is_reported_once_history_exists(self):
         for index in range(3):
-            result = self._submit("--wait", label=f"history-{index}")
+            result = self._submit("--wait", description=f"history-{index}")
             self.assertEqual(result.returncode, 0, result.stderr)
         # testhost 只有 2 个 light 槽：先全部占住，探针才会稳定留在队列里。
         # 否则执行器可能在取号回执和详情请求之间就把它认领掉，而 queue 段
         # 只对 queued 任务填充——Windows 执行机上偶发 KeyError 就是这个竞态。
         for index in range(2):
             result = self._submit(
-                "--detach", label=f"eta-blocker-{index}",
+                "--detach", description=f"eta-blocker-{index}",
                 command=[sys.executable.replace("\\", "/"), "-c",
                          "import time; time.sleep(8)"])
             self.assertEqual(result.returncode, 0, result.stderr)
             self._wait_status(job_id_from(result.stdout), ("running",),
                               timeout=30)
-        receipt = self._submit("--detach", label="eta-probe")
+        receipt = self._submit("--detach", description="eta-probe")
         self.assertEqual(receipt.returncode, 0, receipt.stderr)
         job_id = job_id_from(receipt.stdout)
         job = self._api(f"/api/jobs/{job_id}")
@@ -466,11 +468,11 @@ class EndToEndM1Tests(unittest.TestCase):
     # ------------------------------------------------------------ 幂等
     def test_idempotent_key_reuses_one_ticket(self):
         first = self._submit("--detach", "--idempotency-key", "e2e-idem-1",
-                             label="idem")
+                             description="idem")
         self.assertEqual(first.returncode, 0, first.stderr)
         first_id = job_id_from(first.stdout)
         second = self._submit("--detach", "--idempotency-key", "e2e-idem-1",
-                              label="idem")
+                              description="idem")
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("already queued", second.stdout)
         self.assertEqual(job_id_from(second.stdout), first_id)
@@ -478,17 +480,17 @@ class EndToEndM1Tests(unittest.TestCase):
         self._wait_status(first_id, ("succeeded", "failed", "error"), timeout=60)
 
         jobs = self._api("/api/jobs?limit=200")["jobs"]
-        self.assertEqual(sum(1 for job in jobs if job["label"] == "idem"), 1)
+        self.assertEqual(sum(1 for job in jobs if job["description"] == "idem"), 1)
 
         # 脏工作区：每次 ct run 都会生成不同的快照 sha，重试仍必须复用。
         dirty_file = self.repo / "dirty-for-idem.txt"
         dirty_file.write_text("dirty", encoding="utf-8")
         try:
             dirty_first = self._submit("--detach", "--idempotency-key",
-                                       "e2e-idem-dirty", label="idem-dirty")
+                                       "e2e-idem-dirty", description="idem-dirty")
             self.assertEqual(dirty_first.returncode, 0, dirty_first.stderr)
             dirty_second = self._submit("--detach", "--idempotency-key",
-                                        "e2e-idem-dirty", label="idem-dirty")
+                                        "e2e-idem-dirty", description="idem-dirty")
             self.assertEqual(dirty_second.returncode, 0, dirty_second.stderr)
             self.assertEqual(job_id_from(dirty_first.stdout),
                              job_id_from(dirty_second.stdout))
@@ -496,7 +498,7 @@ class EndToEndM1Tests(unittest.TestCase):
             dirty_file.write_text("dirty-changed", encoding="utf-8")
             dirty_changed = self._submit(
                 "--detach", "--idempotency-key", "e2e-idem-dirty",
-                label="idem-dirty")
+                description="idem-dirty")
             self.assertEqual(dirty_changed.returncode, 2, dirty_changed.stdout)
             self.assertIn("different", dirty_changed.stderr)
         finally:
@@ -507,14 +509,14 @@ class EndToEndM1Tests(unittest.TestCase):
         try:
             git(self.repo, "commit", "--allow-empty", "-qm", "idem code bump")
             bumped = self._submit("--detach", "--idempotency-key",
-                                  "e2e-idem-1", label="idem")
+                                  "e2e-idem-1", description="idem")
             self.assertEqual(bumped.returncode, 2, bumped.stdout)
             self.assertIn("different", bumped.stderr)
         finally:
             git(self.repo, "reset", "--hard", "-q", head)
 
         conflict = self._submit("--detach", "--idempotency-key", "e2e-idem-1",
-                                label="idem-other")
+                                description="idem-other")
         self.assertEqual(conflict.returncode, 2)
         self.assertIn("different", conflict.stderr)
 
@@ -524,7 +526,7 @@ class EndToEndM1Tests(unittest.TestCase):
         try:
             for index in range(2):
                 result = self._submit(
-                    "--detach", label=f"hold-blocker-{index}",
+                    "--detach", description=f"hold-blocker-{index}",
                     command=["bash", "-c", "sleep 90"])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 blockers.append(job_id_from(result.stdout))
@@ -532,7 +534,7 @@ class EndToEndM1Tests(unittest.TestCase):
                 self._wait_status(job_id, ("running",), timeout=60)
 
             held = self._submit("--detach", "--hold-while-alive",
-                                "--hold-timeout", "2s", label="hold-me")
+                                "--hold-timeout", "2s", description="hold-me")
             self.assertEqual(held.returncode, 0, held.stderr)
             held_id = job_id_from(held.stdout)
             self.assertIn("hold:", held.stdout)
@@ -554,7 +556,7 @@ class EndToEndM1Tests(unittest.TestCase):
         try:
             for index in range(2):
                 result = self._submit(
-                    "--detach", label=f"hb-blocker-{index}",
+                    "--detach", description=f"hb-blocker-{index}",
                     command=["bash", "-c", "sleep 90"])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 blockers.append(job_id_from(result.stdout))
@@ -562,7 +564,7 @@ class EndToEndM1Tests(unittest.TestCase):
                 self._wait_status(job_id, ("running",), timeout=60)
 
             held = self._submit("--detach", "--hold-while-alive",
-                                "--hold-timeout", "6s", label="hb-hold")
+                                "--hold-timeout", "6s", description="hb-hold")
             self.assertEqual(held.returncode, 0, held.stderr)
             held_id = job_id_from(held.stdout)
 
@@ -587,7 +589,7 @@ class EndToEndM1Tests(unittest.TestCase):
     # ------------------------------------------------------------ 等待退出码
     def test_wait_until_started_and_local_timeout(self):
         try:
-            result = self._submit("--detach", label="started-probe",
+            result = self._submit("--detach", description="started-probe",
                                   command=["bash", "-c", "sleep 8"])
             self.assertEqual(result.returncode, 0, result.stderr)
             job_id = job_id_from(result.stdout)

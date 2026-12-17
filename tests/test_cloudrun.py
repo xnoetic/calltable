@@ -143,6 +143,7 @@ class Base(unittest.TestCase):
 
     def submit(self, cmd=("echo", "hi"), host="cloudrun", **extra):
         body = {"project": "demo", "host": host, "cmd": list(cmd),
+                "description": "cloudrun unit test",
                 "client_version": "9.9.9"}
         body.update(extra)
         return self.hub.create_job(body)
@@ -683,7 +684,8 @@ class OverflowGroupTests(Base):
     def test_project_without_a_cloudrun_profile_never_overflows(self):
         self.fill_h1()
         job = self.hub.create_job({"project": "other", "host": "pool",
-                                   "cmd": ["true"], "client_version": "9.9.9"})
+                                   "cmd": ["true"], "description": "no overflow",
+                                   "client_version": "9.9.9"})
         self.assertEqual(job["targets"], ["h1"])
         self.tick()
         self.assertEqual(self.api.runs, [])
@@ -775,7 +777,8 @@ class OverflowGroupTests(Base):
         self.assertFalse(self.provisioner.summary()["cloudrun"]["cooling_down"])
         self.assertEqual(self.store.host_cooldowns, {})
         healthy = self.hub.create_job({"project": "other", "host": "cloudrun",
-                                       "cmd": ["true"], "client_version": "9.9.9"})
+                                       "cmd": ["true"], "description": "healthy",
+                                       "client_version": "9.9.9"})
         self.api.fail_run = False
         self.tick()
         self.assertEqual(self.api.runs[-1]["env"]["CALLTABLE_JOB_ID"], healthy["id"])
@@ -950,6 +953,7 @@ class UnknownProviderTests(unittest.TestCase):
         self.assertNotIn("odd", self.hub.ephemeral_hosts())
         job = self.hub.create_job({"project": "demo", "host": "odd",
                                    "cmd": ["echo", "hi"],
+                                   "description": "unknown provider",
                                    "client_version": "9.9.9"})
         self.hub.heartbeat("odd", "w1", [])
         payload = self.hub.claim("odd", "w1")
@@ -962,6 +966,7 @@ class UnknownProviderTests(unittest.TestCase):
     def test_unknown_provider_host_is_reaped_when_stale(self):
         job = self.hub.create_job({"project": "demo", "host": "odd",
                                    "cmd": ["echo", "hi"],
+                                   "description": "unknown provider",
                                    "client_version": "9.9.9"})
         self.hub.heartbeat("odd", "w1", [])
         self.assertIsNotNone(self.hub.claim("odd", "w1"))

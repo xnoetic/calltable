@@ -148,10 +148,12 @@ def remote_script(python: str) -> str:
 
 
 def ct_command(host: Host, *, project: str, slot: str, timeout: str,
-               label: str, python_executable: str | None = None) -> list[str]:
+               description: str = "", issue_url: str = "", pr_url: str = "",
+               note: str = "",
+               python_executable: str | None = None) -> list[str]:
     """The local ``ct run`` invocation for one host."""
     executable = python_executable or sys.executable
-    return [
+    command = [
         executable, "-m", "calltable", "cli", "run",
         "--project", project,
         "--host", host.name,
@@ -160,9 +162,17 @@ def ct_command(host: Host, *, project: str, slot: str, timeout: str,
         "--yes",
         "--wait",
         "--timeout", timeout,
-        "--label", label,
-        "--", "bash", "-c", remote_script(host.python),
     ]
+    if issue_url:
+        command.extend(["--issue", issue_url])
+    if pr_url:
+        command.extend(["--pr", pr_url])
+    if description:
+        command.extend(["--description", description])
+    if note:
+        command.extend(["--note", note])
+    command.extend(["--", "bash", "-c", remote_script(host.python)])
+    return command
 
 
 # ------------------------------------------------------------------ git 信息
@@ -176,14 +186,14 @@ def _git(root: Path, *args: str) -> str:
 
 
 def repository_state(root: Path = REPO_ROOT) -> tuple[str, bool]:
-    """(short HEAD sha, worktree dirty) — what the job label advertises."""
+    """(short HEAD sha, worktree dirty) — what the job description advertises."""
     sha = _git(root, "rev-parse", "--short", "HEAD").strip()
     dirty = bool(_git(root, "status", "--porcelain").strip())
     return sha, dirty
 
 
-def build_label(sha: str, dirty: bool, host: str) -> str:
-    return f"ci-local {sha}{'+dirty' if dirty else ''} {host}"
+def build_description(sha: str, dirty: bool, host: str) -> str:
+    return f"ci-local full test suite {sha}{'+dirty' if dirty else ''} on {host}"
 
 
 # --------------------------------------------------------------- 日志与结果
@@ -313,11 +323,13 @@ def _pump(stream, log, result: HostResult, announce) -> None:
 
 
 def run_one(host: Host, *, run_dir: Path, project: str, slot: str,
-            timeout: str, label: str, deadline_seconds: int,
+            timeout: str, description: str, deadline_seconds: int,
+            issue_url: str = "", pr_url: str = "", note: str = "",
             announce=None) -> HostResult:
     """Submit one job, stream it into ``run_dir/<host>.log``, evaluate it."""
     command = ct_command(host, project=project, slot=slot, timeout=timeout,
-                         label=label)
+                         description=description, issue_url=issue_url,
+                         pr_url=pr_url, note=note)
     log_path = run_dir / f"{host.name}.log"
     result = HostResult(host=host.name, log_path=log_path, command=command)
     started = time.monotonic()
@@ -382,6 +394,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", default=DEFAULT_TIMEOUT,
                         help="job timeout passed to ct run "
                              f"(default: {DEFAULT_TIMEOUT})")
+    parser.add_argument("--issue", "--issue-url", dest="issue_url", default="",
+                        metavar="URL", help="issue URL passed to ct run")
+    parser.add_argument("--pr", "--pr-url", dest="pr_url", default="",
+                        metavar="URL", help="pull request URL passed to ct run")
+    parser.add_argument("--description", "--desc", dest="description",
+                        default="", metavar="TEXT",
+                        help="natural-language job description passed to ct run "
+                             "(defaults to ci-local summary when neither "
+                             "--issue nor --pr is set)")
+    parser.add_argument("--note", default="", metavar="TEXT",
+                        help="optional note passed to ct run")
     parser.add_argument("--log-dir", default=str(REPO_ROOT / ".ci-local"),
                         help="where per-host logs are written "
                              "(default: .ci-local/)")
@@ -416,12 +439,21 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    def host_description(host_name: str) -> str:
+        if args.description:
+            return args.description
+        if args.issue_url or args.pr_url:
+            return ""
+        return build_description(sha, dirty, host_name)
+
     if args.dry_run:
         for host in hosts:
-            label = build_label(sha, dirty, host.name)
+            description = host_description(host.name)
             command = ct_command(host, project=args.project, slot=args.slot,
-                                 timeout=args.timeout, label=label)
-            print(f"[{host.name}] python={host.python} label={label!r}")
+                                 timeout=args.timeout, description=description,
+                                 issue_url=args.issue_url, pr_url=args.pr_url,
+                                 note=args.note)
+            print(f"[{host.name}] python={host.python} description={description!r}")
             print(_indent(shlex.join(command[:-1]) + " '<script below>'", "  "))
             print(_indent(remote_script(host.python), "  | "))
             print()
@@ -435,8 +467,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot create {run_dir}: {exc}", file=sys.stderr)
         return 2
 
-    base_label = f"ci-local {sha}{'+dirty' if dirty else ''}"
-    print(f"calltable local CI: {len(hosts)} host(s), label {base_label!r}")
+    base_desc = args.description or f"ci-local full test suite {sha}{'+dirty' if dirty else ''}"
+    print(f"calltable local CI: {len(hosts)} host(s), description {base_desc!r}")
     for host in hosts:
         print(f"  {host.name}: python={host.python}")
     print(f"logs: {display_path(run_dir)}")
@@ -455,7 +487,8 @@ def main(argv: list[str] | None = None) -> int:
             results[index] = run_one(
                 host, run_dir=run_dir, project=args.project, slot=args.slot,
                 timeout=args.timeout,
-                label=build_label(sha, dirty, host.name),
+                description=host_description(host.name),
+                issue_url=args.issue_url, pr_url=args.pr_url, note=args.note,
                 deadline_seconds=deadline, announce=announce)
         except Exception as exc:  # never lose a host from the summary
             results[index] = HostResult(

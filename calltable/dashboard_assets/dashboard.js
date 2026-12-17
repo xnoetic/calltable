@@ -72,6 +72,92 @@
     return m ? '#' + m[1] : s;
   }
 
+  function safeHttpUrl(u) {
+    const s = String(u == null ? '' : u).trim();
+    if (!s) return '';
+    try {
+      const parsed = new URL(s);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return s;
+    } catch (e) {}
+    return '';
+  }
+
+  function extractRefNumber(u) {
+    const s = safeHttpUrl(u);
+    if (!s) return '';
+    let parsed;
+    try { parsed = new URL(s); } catch (e) { return ''; }
+    const path = (parsed.pathname || '').replace(/\/+$/, '');
+    let m = path.match(/\/(?:issues|issue|pull|pulls|merge_requests|pull-requests|pr|mr)\/(\d+)(?:\/|$)/i);
+    if (m) return '#' + m[1];
+    m = path.match(/\/(?:issue|issues|browse|ticket|tickets)\/([A-Za-z][A-Za-z0-9]*-\d+)(?:\/|$)/i);
+    if (m) return m[1].toUpperCase();
+    m = path.match(/\/([A-Z][A-Z0-9]{1,15}-\d+)(?:\/|$)/);
+    if (m) return m[1];
+    m = path.match(/\/(\d+)$/);
+    if (m) return '#' + m[1];
+    const keys = ['id', 'issue', 'pr', 'ticket'];
+    for (let i = 0; i < keys.length; i++) {
+      const val = (parsed.searchParams.get(keys[i]) || '').trim();
+      if (!val) continue;
+      if (/^\d+$/.test(val)) return '#' + val;
+      if (/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(val)) return val.toUpperCase();
+    }
+    return '';
+  }
+
+  function refLinkHtml(url, kindLabel) {
+    const safe = safeHttpUrl(url);
+    if (!safe) return '<span class="ref-empty">–</span>';
+    const num = extractRefNumber(safe) || '链接';
+    return '<a class="ref-link" href="' + esc(safe) + '" target="_blank" rel="noopener noreferrer" title="' +
+      esc(safe) + '" aria-label="' + esc((kindLabel ? kindLabel + ' ' : '') + num) + '">' +
+      esc(num) + '</a>';
+  }
+
+  function drawerRefHtml(url) {
+    const safe = safeHttpUrl(url);
+    if (!safe) return '–';
+    const num = extractRefNumber(safe);
+    const lead = num ? '<span class="drawer-ref-num">' + esc(num) + '</span> ' : '';
+    return '<a class="drawer-ref-link" href="' + esc(safe) + '" target="_blank" rel="noopener noreferrer">' +
+      lead + '<span class="drawer-ref-url">' + esc(safe) + '</span></a>';
+  }
+
+  function jobSummary(job) {
+    if (!job) return '';
+    const bits = [];
+    const issueNum = extractRefNumber(job.issue_url);
+    const prNum = extractRefNumber(job.pr_url);
+    if (job.issue_url) bits.push('Issue ' + (issueNum || '链接'));
+    if (job.pr_url) bits.push('PR ' + (prNum || '链接'));
+    const desc = String(job.description || '').trim();
+    const note = String(job.note || '').trim();
+    const legacy = String(job.label || '').trim();
+    if (desc) bits.push(desc);
+    else if (!bits.length && !note && legacy) bits.push(legacy);
+    if (note && !desc) bits.push(note);
+    return bits.join(' · ');
+  }
+
+  function jobDescNoteHtml(job) {
+    const desc = String((job && job.description) || '').trim();
+    const note = String((job && job.note) || '').trim();
+    const legacy = String((job && job.label) || '').trim();
+    const hasRef = Boolean((job && job.issue_url) || (job && job.pr_url));
+    const main = desc || (!hasRef && !note ? legacy : '');
+    if (!main && !note) return '<span class="ref-empty">–</span>';
+    let out = '';
+    if (main) {
+      out += '<div class="cell-desc" title="' + esc(main) + '">' + esc(main) + '</div>';
+    }
+    if (note) {
+      out += '<div class="cell-note" title="' + esc(note) + '">' +
+        '<span class="note-k">备注</span>' + esc(note) + '</div>';
+    }
+    return out;
+  }
+
   function fmtDur(sec) {
     if (sec == null || isNaN(sec)) return '–';
     sec = Math.max(0, Math.round(sec));
@@ -292,7 +378,8 @@
     const ts = payload.created_at ? (Date.parse(payload.created_at) / 1000) : (Date.now() / 1000);
     const key = 'sse:' + (payload.event_id || (eventType + ':' + job.id + ':' + job.status));
     let lvl = 'INFO', lvlCls = 'lvl-info', text = '';
-    const tag = job.project + ' ' + compactId(job.id) + (job.label ? ' · ' + job.label : '');
+    const summary = jobSummary(job);
+    const tag = job.project + ' ' + compactId(job.id) + (summary ? ' · ' + summary : '');
     if (eventType === 'job.queued') {
       lvl = 'WAIT'; lvlCls = 'lvl-warn';
       text = tag + ' @ ' + (job.host || '');
@@ -429,12 +516,13 @@
         const m = statusMeta(j.status);
         const ts = j.finished || j.started || j.created || state.server_time;
         const dur = (j.started && j.finished) ? ' (' + fmtDur(j.finished - j.started) + ')' : '';
+        const summary = jobSummary(j);
         seed.push({
           key: 'init:job:' + j.id + ':' + j.status,
           ts: ts,
           lvl: m.lvl,
           lvlCls: m.lvlCls,
-          text: j.project + ' ' + compactId(j.id) + (j.label ? ' · ' + j.label : '') + dur,
+          text: j.project + ' ' + compactId(j.id) + (summary ? ' · ' + summary : '') + dur,
           jobId: j.id,
         });
       });
@@ -483,11 +571,12 @@
       if (prev && prev !== j.status && app.sse !== 'open') {
         const m = statusMeta(j.status);
         const dur = (j.started && j.finished) ? ' (' + fmtDur(j.finished - j.started) + ')' : '';
+        const summary = jobSummary(j);
         pushFeed({
           key: 'poll:job:' + j.id + ':' + j.status,
           ts: j.finished || j.started || j.created || Date.now() / 1000,
           lvl: m.lvl, lvlCls: m.lvlCls,
-          text: j.project + ' ' + compactId(j.id) + (j.label ? ' · ' + j.label : '') + dur,
+          text: j.project + ' ' + compactId(j.id) + (summary ? ' · ' + summary : '') + dur,
           jobId: j.id,
         });
       }
@@ -858,11 +947,12 @@
 
   function hostRunItemHtml(j) {
     const dur = j.started ? fmtDur(Date.now() / 1000 - j.started) : '–';
+    const summary = jobSummary(j);
     return '<button type="button" class="host-run-btn" data-open-job="' + esc(j.id) + '" title="' +
-      esc(j.id + (j.label ? ' · ' + j.label : '')) + '">' +
+      esc(j.id + (summary ? ' · ' + summary : '')) + '">' +
       '<span class="host-run-id">' + esc(compactId(j.id)) + '</span>' +
       '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
-      '<span class="host-run-lbl">' + esc(j.label || '') + '</span>' +
+      '<span class="host-run-lbl">' + esc(summary) + '</span>' +
       '<span class="host-run-dur num" data-live-start="' + esc(j.started || '') + '">' + esc(dur) + '</span>' +
       '</button>';
   }
@@ -956,11 +1046,12 @@
         '<section class="modal-sec">' +
           '<div class="modal-sec-head"><span>排队中</span><span class="mono">' + esc(queuedForHost.length) + '</span></div>' +
           '<div class="modal-runs">' + queuedForHost.map(function (j) {
+            const summary = jobSummary(j);
             return '<button type="button" class="host-run-btn" style="border-left-color:var(--warn)" data-open-job="' +
-              esc(j.id) + '" title="' + esc(j.id) + '">' +
+              esc(j.id) + '" title="' + esc(j.id + (summary ? ' · ' + summary : '')) + '">' +
               '<span class="host-run-id" style="color:var(--warn)">' + esc(compactId(j.id)) + '</span>' +
               '<span class="host-run-proj">' + esc(j.project || '') + '</span>' +
-              '<span class="host-run-lbl">' + esc(j.label || '') + '</span>' +
+              '<span class="host-run-lbl">' + esc(summary) + '</span>' +
               '<span class="host-run-dur num">' + esc(fmtDur(j.queued_seconds)) + '</span>' +
               '</button>';
           }).join('') + '</div>' +
@@ -1142,10 +1233,12 @@
       '<div class="mob-st">' + statusBadge('queued') + '</div></td>' +
       '<td class="c-proj">' + esc(job.project) + '</td>' +
       '<td class="c-host">' + esc(job.host) + ' · ' + esc(job.slot) + '</td>' +
+      '<td class="c-ref">' + refLinkHtml(job.issue_url, 'Issue') + '</td>' +
+      '<td class="c-ref">' + refLinkHtml(job.pr_url, 'PR') + '</td>' +
+      '<td class="c-desc">' + jobDescNoteHtml(job) + '</td>' +
       '<td class="c-wait num">' + esc(fmtDur(job.queued_seconds)) + ' · ' + esc(ahead) + '</td>' +
       '<td class="c-est num">' + esc(fmtEst(q.wait_seconds)) + '</td>' +
-      '<td class="c-est num">' + esc(fmtEst(q.runtime_seconds)) + '</td>' +
-      '<td class="c-lbl">' + esc(job.label || '–') + '</td>';
+      '<td class="c-est num">' + esc(fmtEst(q.runtime_seconds)) + '</td>';
   }
 
   function jobRowCells(job) {
@@ -1159,7 +1252,9 @@
       '<td class="c-status">' + statusBadge(job.status, job.exit_code) + '</td>' +
       '<td class="c-proj">' + esc(job.project) + dirtyTag + '</td>' +
       '<td class="c-host">' + esc(job.host) + ' · ' + esc(job.slot) + '</td>' +
-      '<td class="c-lbl">' + esc(job.label || '–') + '</td>' +
+      '<td class="c-ref">' + refLinkHtml(job.issue_url, 'Issue') + '</td>' +
+      '<td class="c-ref">' + refLinkHtml(job.pr_url, 'PR') + '</td>' +
+      '<td class="c-desc">' + jobDescNoteHtml(job) + '</td>' +
       '<td class="c-dur num"' + liveAttr + '>' + esc(fmtDur(dur)) + '</td>';
   }
 
@@ -1248,22 +1343,26 @@
 
   const QUEUE_HEADS = [
     ['任务号', 'c-id'], ['项目', 'c-proj'], ['主机 / 槽位', 'c-host'],
-    ['已等 / 排位', 'c-wait'], ['预计等待', 'c-est'], ['预计耗时', 'c-est'], ['标签', 'c-lbl'],
+    ['Issue', 'c-ref'], ['PR', 'c-ref'], ['说明 / 备注', 'c-desc'],
+    ['已等 / 排位', 'c-wait'], ['预计等待', 'c-est'], ['预计耗时', 'c-est'],
   ];
   const JOBS_HEADS = [
     ['任务号', 'c-id'], ['状态', 'c-status'], ['项目', 'c-proj'],
-    ['主机 / 槽位', 'c-host'], ['标签', 'c-lbl'], ['耗时', 'c-dur'],
+    ['主机 / 槽位', 'c-host'], ['Issue', 'c-ref'], ['PR', 'c-ref'],
+    ['说明 / 备注', 'c-desc'], ['耗时', 'c-dur'],
   ];
 
   function queueSig(j) {
     const q = j.queue || {};
     return [j.id, j.project, j.host, j.slot, j.queued_seconds, j.ahead,
-      q.wait_seconds, q.runtime_seconds, j.label].join('|');
+      q.wait_seconds, q.runtime_seconds, j.issue_url, j.pr_url,
+      j.description, j.note, j.label].join('|');
   }
 
   function jobSig(j) {
     return [j.id, j.status, j.exit_code, j.project, j.dirty ? 1 : 0,
-      j.host, j.slot, j.label, j.started, j.finished].join('|');
+      j.host, j.slot, j.issue_url, j.pr_url, j.description, j.note,
+      j.label, j.started, j.finished].join('|');
   }
 
   function filterJobs(jobs) {
@@ -1274,7 +1373,10 @@
       if (app.filterStatus === 'failed' && !isFailure(j.status) && j.status !== 'cancelled') return false;
       if (app.filterStatus === 'succeeded' && j.status !== 'succeeded') return false;
       if (!q) return true;
-      const hay = [j.id, j.project, j.host, j.slot, j.label, j.submitter, j.agent].join(' ').toLowerCase();
+      const hay = [j.id, j.project, j.host, j.slot,
+        j.issue_url, extractRefNumber(j.issue_url),
+        j.pr_url, extractRefNumber(j.pr_url),
+        j.description, j.note, j.label, j.submitter, j.agent].join(' ').toLowerCase();
       return hay.indexOf(q) >= 0;
     });
   }
@@ -1514,8 +1616,16 @@
     rows.push(kvHtml('主机 / 槽位', esc(job.host || '–') + ' / ' + esc(job.slot || '–')));
     rows.push(kvHtml('提交人', esc(job.submitter || '–') +
       (job.agent ? ' <span class="tag">' + esc(job.agent) + '</span>' : '')));
-    rows.push(kvHtml('标签', esc(job.label || '–')));
     rows.push(kvHtml('锁', esc(((job.locks_display || job.locks || []).join(', ')) || '–')));
+    rows.push(kvHtml('Issue', drawerRefHtml(job.issue_url), Boolean(job.issue_url)));
+    rows.push(kvHtml('PR', drawerRefHtml(job.pr_url), Boolean(job.pr_url)));
+    rows.push(kvHtml('任务说明', esc(job.description || '–'),
+      Boolean(job.description && job.description.length > 24)));
+    rows.push(kvHtml('备注', esc(job.note || '–'),
+      Boolean(job.note && job.note.length > 24)));
+    if (job.label && job.label !== job.note) {
+      rows.push(kvHtml('旧标签', esc(job.label)));
+    }
     rows.push(kvHtml('SHA', esc(job.sha || '–') +
       (job.dirty ? ' <span class="tag tag-warn">dirty</span>' : ''), true));
 

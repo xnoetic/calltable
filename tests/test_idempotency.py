@@ -120,9 +120,11 @@ class IdempotencyHttpTests(unittest.TestCase):
         return urllib.request.urlopen(request, timeout=10)
 
     @staticmethod
-    def _body(label="idem"):
-        return {"project": "demo", "host": "h1", "slot": "light",
-                "cmd": ["true"], "label": label}
+    def _body(description="idem", **extra):
+        body = {"project": "demo", "host": "h1", "slot": "light",
+                "cmd": ["true"], "description": description}
+        body.update(extra)
+        return body
 
     def test_header_key_replays_with_200_and_no_duplicate(self):
         with self._post(self._body(), key="http-key") as resp:
@@ -299,6 +301,10 @@ class MigrationTests(unittest.TestCase):
             self.assertIsNotNone(job)
             self.assertEqual(job["status"], "succeeded")
             self.assertEqual(job["label"], "old")
+            self.assertEqual(job["issue_url"], "")
+            self.assertEqual(job["pr_url"], "")
+            self.assertEqual(job["description"], "")
+            self.assertEqual(job["note"], "old")
             self.assertEqual(job["webhooks"], [])
             self.assertEqual(job["hold_seconds"], 0)
             self.assertEqual(job["idempotency_key"], "")
@@ -306,7 +312,8 @@ class MigrationTests(unittest.TestCase):
             columns = {row["name"] for row in store.conn.execute(
                 "PRAGMA table_info(jobs)")}
             for column in ("webhooks", "hold_seconds", "last_hold",
-                           "idempotency_key"):
+                           "idempotency_key", "issue_url", "pr_url",
+                           "description", "note"):
                 self.assertIn(column, columns)
             tables = {row["name"] for row in store.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -318,8 +325,17 @@ class MigrationTests(unittest.TestCase):
             new = store.create_job(project="demo", host="h1", slot="light",
                                    locks=[], cmd=["true"], profile="demo@h1")
             self.assertEqual(new["status"], "queued")
+            # 已同步的 note 改成别的文本后，再次打开数据库迁移不会覆盖它
+            store.conn.execute(
+                "UPDATE jobs SET note = 'custom' WHERE id = 'job-old'")
+            store.conn.commit()
         finally:
             store.close()
+        reopened = Store(self.db)
+        try:
+            self.assertEqual(reopened.job("job-old")["note"], "custom")
+        finally:
+            reopened.close()
 
     def test_overflow_columns_are_added_to_an_old_database(self):
         store = Store(self.db)
@@ -352,6 +368,7 @@ class MigrationTests(unittest.TestCase):
         try:
             self.assertIsNotNone(hub.store.job("job-old"))
             job = hub.create_job({"project": "demo", "host": "h1",
+                                  "description": "post-migration job",
                                   "cmd": ["true"]})
             receipt = hub.with_queue_info([job])[0]
             self.assertEqual(receipt["queue"]["ahead"], 0)

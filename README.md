@@ -572,7 +572,10 @@ ct run    snapshot the worktree and submit a job
           --project P --host H|--platform linux|windows|macos
             (both optional inside a repo with .calltable.json)
           --slot S --lock L (repeatable) --no-lock
-          --timeout 3h --label TEXT --agent NAME
+          --issue URL --pr URL --description TEXT --note TEXT
+            (require --issue and/or --pr, or --description when neither applies;
+             replaces --label; --note is optional)
+          --timeout 3h --agent NAME
           --base-ref origin/main | --no-base-ref
             (the commit must contain the base ref, else rejected)
           --notify URL (repeatable, 0.3: signed job.started/finished)
@@ -643,7 +646,7 @@ each URL's `pending`/`delivered`/`failed` state. Examples:
 `ct run --idempotency-key <key>` (or the `Idempotency-Key` HTTP header) makes a
 retried submission reuse the same job inside the hub window (default 24 h).
 Same key + same parameters (project, host, cmd, base ref, slot, locks, timeout,
-label) **and the same code content** returns the original job with no new queue
+issue_url, pr_url, description, note) **and the same code content** returns the original job with no new queue
 place. Code identity is the commit sha for a clean tree and the snapshot's tree
 hash for a dirty tree, so a retry after a network failure (same content) reuses
 the ticket while changed content gets `409` explaining the conflict. Details:
@@ -679,6 +682,10 @@ Notes:
 
 * The submitter defaults to `<host>/<user>/<repo>@<branch>`; `--agent` (or
   `CALLTABLE_AGENT`) is stored separately so you can tell sessions apart.
+* Every queued job must carry its `--issue <url>` and/or `--pr <url>`, or a
+  natural-language `--description <text>` when neither applies (replacing the
+  old `--label`). `--note <text>` is optional. The web UI shows the extracted
+  issue and PR numbers in separate clickable hyperlink columns.
 * `ct run` only reads your worktree: it builds the snapshot with a temporary
   `GIT_INDEX_FILE`, so `.git/index`, `HEAD` and the working tree are untouched.
 * The submitted commit must already contain the baseline (`origin/main` by

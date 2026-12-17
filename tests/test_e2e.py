@@ -217,6 +217,7 @@ class EndToEndTests(unittest.TestCase):
         legacy = self._api("/api/jobs", method="POST", body={
             "project": "ruled", "host": "testhost", "slot": "light",
             "locks": [], "timeout": 3600, "cmd": ["bash", "gate.sh"],
+            "description": "legacy client rule test",
             "sha": ""})
         self.assertEqual(legacy["slot"], "heavy")
         self.assertEqual(legacy["locks"], ["ruled-gate@{host}"])
@@ -230,6 +231,7 @@ class EndToEndTests(unittest.TestCase):
         modern = self._api("/api/jobs", method="POST", body={
             "project": "ruled", "host": "testhost", "slot": "light",
             "client_version": __version__, "cmd": ["bash", "gate.sh"],
+            "description": "modern client rule test",
             "sha": ""})
         self.assertEqual(modern["slot"], "light")
         self.assertEqual(modern["locks"], ["ruled-gate@{host}"])
@@ -245,7 +247,7 @@ class EndToEndTests(unittest.TestCase):
                 [sys.executable, "-m", "calltable", "cli", "run",
                  "--config", str(self.config_path), "--host", "testhost",
                  "--project", "demo", "--repo", str(self.repo),
-                 "--label", "drain-probe",
+                 "--description", "drain-probe",
                  "--", sys.executable.replace("\\", "/"), "-c", "print(2)"],
                 cwd=str(REPO_ROOT), env=self.env, capture_output=True,
                 text=True, timeout=120)
@@ -268,11 +270,12 @@ class EndToEndTests(unittest.TestCase):
                       body={"drain": False})
 
     # ------------------------------------------------------------ 断点续传
-    def _submit_detached(self, label):
+    def _submit_detached(self, description):
         cli = subprocess.run(
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "testhost",
-             "--project", "demo", "--repo", str(self.repo), "--label", label,
+             "--project", "demo", "--repo", str(self.repo),
+             "--description", description,
              "--", sys.executable.replace("\\", "/"), "-c", "print(3)"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=180)
@@ -333,7 +336,10 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(self.repo), "--wait", "--label", "e2e",
+             "--repo", str(self.repo), "--wait",
+             "--issue", "https://github.com/xnoetic/calltable/issues/31",
+             "--pr", "https://github.com/xnoetic/calltable/pull/33",
+             "--description", "e2e", "--note", "e2e note",
              "--agent", "e2e-agent",
              "--", sys.executable.replace("\\", "/"), "-c", COMMAND],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
@@ -348,7 +354,12 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "status", "--porcelain"), before)
 
         jobs = self._api("/api/jobs")["jobs"]
-        job = next(j for j in jobs if j["label"] == "e2e")
+        job = next(j for j in jobs if j["description"] == "e2e")
+        self.assertEqual(job["issue_url"],
+                         "https://github.com/xnoetic/calltable/issues/31")
+        self.assertEqual(job["pr_url"],
+                         "https://github.com/xnoetic/calltable/pull/33")
+        self.assertEqual(job["note"], "e2e note")
         self.assertEqual(job["status"], "succeeded")
         self.assertEqual(job["exit_code"], 0)
         self.assertTrue(job["dirty"])
@@ -397,7 +408,7 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(self.repo), "--label", "wait-me", "--detach",
+             "--repo", str(self.repo), "--description", "wait-me", "--detach",
              "--", "bash", "-c", "echo waited; sleep 1; exit 5"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=120)
@@ -418,7 +429,7 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(self.repo), "--label", "cancel-me", "--detach",
+             "--repo", str(self.repo), "--description", "cancel-me", "--detach",
              "--", "bash", "-c", "echo started; sleep 120"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=120)
@@ -463,7 +474,7 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(self.repo), "--wait", "--label", "auth-check",
+             "--repo", str(self.repo), "--wait", "--description", "auth-check",
              "--", sys.executable.replace("\\", "/"), "-c",
              "import os;os.makedirs('artifacts',exist_ok=True);"
              "open('artifacts/auth.txt','w').write('ok')"],
@@ -471,7 +482,7 @@ class EndToEndTests(unittest.TestCase):
             timeout=180)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         jobs = self._api("/api/jobs")["jobs"]
-        job = next(j for j in jobs if j["label"] == "auth-check")
+        job = next(j for j in jobs if j["description"] == "auth-check")
 
         url = (f"http://127.0.0.1:{self.port}/api/jobs/{job['id']}"
                f"/artifacts/artifacts%2Fauth.txt")
@@ -506,13 +517,13 @@ class EndToEndTests(unittest.TestCase):
         command = ["bash", "-c",
                    "git rev-parse origin/main; git merge-base HEAD origin/main; sleep 2"]
 
-        def submit(base: str, label: str) -> str:
+        def submit(base: str, description: str) -> str:
             git(repo, "update-ref", "refs/remotes/origin/main", base)
             cli = subprocess.run(
                 [sys.executable, "-m", "calltable", "cli", "run",
                  "--config", str(self.config_path),
                  "--host", "testhost", "--project", "demo",
-                 "--repo", str(repo), "--detach", "--label", label,
+                 "--repo", str(repo), "--detach", "--description", description,
                  "--base-ref", "origin/main", "--", *command],
                 cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
                 timeout=120)
@@ -572,7 +583,7 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(repo), "--detach", "--label", "behind",
+             "--repo", str(repo), "--detach", "--description", "behind",
              "--", "bash", "-c", "echo should-not-run"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=120)
@@ -587,14 +598,14 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "verbatim-proj",
-             "--repo", str(self.repo), "--wait", "--label", "verbatim",
+             "--repo", str(self.repo), "--wait", "--description", "verbatim",
              "--", "bash", "-c", "echo verbatim-ok"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=180)
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertNotIn("note:", cli.stderr)
         jobs = self._api("/api/jobs")["jobs"]
-        job = next(j for j in jobs if j["label"] == "verbatim")
+        job = next(j for j in jobs if j["description"] == "verbatim")
         self.assertEqual(job["project"], "verbatim-proj")
 
     def test_clean_tree_uses_real_head_and_exports_baseline(self):
@@ -613,7 +624,7 @@ class EndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path),
              "--host", "testhost", "--project", "demo",
-             "--repo", str(clean), "--wait", "--label", "clean-tree",
+             "--repo", str(clean), "--wait", "--description", "clean-tree",
              "--", "bash", "-c",
              'echo "CALLTABLE_SHA=$CALLTABLE_SHA BASE=$CALLTABLE_BASE_SHA DIRTY=$CALLTABLE_DIRTY '
              'REF=$CALLTABLE_BASE_REF_SHA"'],
@@ -622,7 +633,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(cli.returncode, 0, cli.stderr)
 
         jobs = self._api("/api/jobs")["jobs"]
-        job = next(j for j in jobs if j["label"] == "clean-tree")
+        job = next(j for j in jobs if j["description"] == "clean-tree")
         self.assertFalse(job["dirty"])
         self.assertEqual(job["sha"], head)
         self.assertEqual(job["base_sha"], head)

@@ -242,6 +242,7 @@ class CloudRunEndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "cloudrun",
              "--project", "demo", "--repo", str(self.repo), "--wait",
+             "--description", "cloudrun e2e execution",
              "--timeout", "3m", "--",
              sys.executable, "-c",
              "import os; print('hello from', os.environ['CALLTABLE_HOST']);"
@@ -303,6 +304,7 @@ class CloudRunEndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "cloudrun",
              "--project", "demo", "--repo", str(self.repo), "--wait",
+             "--description", "cloudrun e2e execution",
              "--timeout", "3m", "--", "bash", "-c", ORPHAN_JOB],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=240)
@@ -321,6 +323,7 @@ class CloudRunEndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "cloudrun",
              "--project", "demo", "--repo", str(self.repo), "--wait",
+             "--description", "cloudrun e2e execution",
              "--timeout", "3m", "--",
              sys.executable, "-c", "print(open('README.md').read().strip())"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,
@@ -374,6 +377,7 @@ class CloudRunEndToEndTests(unittest.TestCase):
             [sys.executable, "-m", "calltable", "cli", "run",
              "--config", str(self.config_path), "--host", "cloudrun",
              "--project", "relay", "--repo", str(self.repo), "--wait",
+             "--description", "cloudrun git relay e2e",
              "--timeout", "3m", "--",
              sys.executable, "-c", "print(open('relay.txt').read().strip())"],
             cwd=str(REPO_ROOT), env=self.env, capture_output=True, text=True,

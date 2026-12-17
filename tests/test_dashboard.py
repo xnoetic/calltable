@@ -415,6 +415,130 @@ class DashboardHostStatusBehaviourTests(unittest.TestCase):
         self.assertTrue(self.out["alertDisabledOnly"]["hidden"])
 
 
+_CONTEXT_HARNESS = r"""
+const app = { openJobId: null, filterStatus: 'all', filterQuery: '' };
+function shortId(id) { return String(id || '').replace(/^job-/, ''); }
+function compactId(id) { return '#' + shortId(id).slice(-6); }
+function fmtDur(s) { return s == null ? '–' : String(Math.round(s)) + 's'; }
+function fmtEst(s) { return s == null ? '未知' : fmtDur(s); }
+function isFailure(st) { return st === 'failed' || st === 'timeout' || st === 'error'; }
+function statusBadge(st) { return '<span>' + esc(st) + '</span>'; }
+/*__BLOCKS__*/
+const out = {};
+out.refs = {
+  ghIssue: extractRefNumber('https://github.com/xnoetic/calltable/issues/31'),
+  ghPr: extractRefNumber('https://github.com/xnoetic/calltable/pull/33/files'),
+  glIssue: extractRefNumber('https://gitlab.com/a/b/-/issues/42'),
+  glMr: extractRefNumber('https://gitlab.com/a/b/-/merge_requests/99'),
+  linear: extractRefNumber('https://linear.app/team/issue/ENG-123/slug'),
+  jira: extractRefNumber('https://acme.atlassian.net/browse/PROJ-456'),
+  xss: safeHttpUrl('javascript:alert(1)'),
+  xssLink: refLinkHtml('javascript:alert(1)', 'Issue'),
+};
+out.queueHeads = QUEUE_HEADS.map(function (h) { return h[0]; });
+out.jobsHeads = JOBS_HEADS.map(function (h) { return h[0]; });
+const sample = {
+  id: 'job-20261217120000-ab12cd',
+  status: 'running',
+  project: 'calltable',
+  host: 'lazyprod',
+  slot: 'heavy',
+  started: 1000,
+  finished: 1030,
+  queued_seconds: 12,
+  ahead: 1,
+  queue: { wait_seconds: 20, runtime_seconds: 60 },
+  issue_url: 'https://github.com/xnoetic/calltable/issues/31',
+  pr_url: 'https://github.com/xnoetic/calltable/pull/33',
+  description: '验证表格新增列',
+  note: '重跑一次',
+};
+out.queueCells = queueRowCells(sample);
+out.jobCells = jobRowCells(sample);
+out.legacyDesc = jobDescNoteHtml({ label: 'legacy-smoke', description: '', note: '' });
+out.migratedDesc = jobDescNoteHtml({ label: 'old-smoke', description: '', note: 'old-smoke' });
+out.noteOnlyDesc = jobDescNoteHtml({
+  issue_url: sample.issue_url, pr_url: '', description: '', note: '只填备注',
+});
+app.filterQuery = '#31';
+out.filterByIssueNum = filterJobs([sample]).length;
+app.filterQuery = '#33';
+out.filterByPrNum = filterJobs([sample]).length;
+app.filterQuery = '重跑一次';
+out.filterByNote = filterJobs([sample]).length;
+console.log(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node 不在 PATH 上")
+class DashboardJobContextTests(unittest.TestCase):
+    """用 node 验证看板的 Issue / PR 独立列、编号提取、超链接安全与搜索筛选。"""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        blocks = [_js_block(source, f"function {name}(") for name in (
+            "esc", "safeHttpUrl", "extractRefNumber", "refLinkHtml",
+            "drawerRefHtml", "jobSummary", "jobDescNoteHtml",
+            "queueRowCells", "jobRowCells", "filterJobs")]
+        for const_head in ("const QUEUE_HEADS = [", "const JOBS_HEADS = ["):
+            start = source.index(const_head)
+            end = source.index("];", start) + 2
+            blocks.append(source[start:end])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "ctx.js"
+            script.write_text(
+                _CONTEXT_HARNESS.replace("/*__BLOCKS__*/", "\n".join(blocks)),
+                encoding="utf-8")
+            proc = subprocess.run([shutil.which("node"), str(script)],
+                                  capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        cls.out = json.loads(proc.stdout)
+
+    def test_ref_extraction_and_xss_safety(self):
+        refs = self.out["refs"]
+        self.assertEqual(refs["ghIssue"], "#31")
+        self.assertEqual(refs["ghPr"], "#33")
+        self.assertEqual(refs["glIssue"], "#42")
+        self.assertEqual(refs["glMr"], "#99")
+        self.assertEqual(refs["linear"], "ENG-123")
+        self.assertEqual(refs["jira"], "PROJ-456")
+        self.assertEqual(refs["xss"], "")
+        self.assertNotIn("javascript:", refs["xssLink"])
+        self.assertNotIn("<a ", refs["xssLink"])
+
+    def test_tables_have_separate_issue_and_pr_columns_with_hyperlinks(self):
+        self.assertIn("Issue", self.out["queueHeads"])
+        self.assertIn("PR", self.out["queueHeads"])
+        self.assertNotIn("标签", self.out["queueHeads"])
+        self.assertIn("Issue", self.out["jobsHeads"])
+        self.assertIn("PR", self.out["jobsHeads"])
+        self.assertNotIn("标签", self.out["jobsHeads"])
+
+        for cells in (self.out["queueCells"], self.out["jobCells"]):
+            self.assertEqual(cells.count('<td class="c-ref">'), 2)
+            self.assertIn('href="https://github.com/xnoetic/calltable/issues/31"', cells)
+            self.assertIn('>#31</a>', cells)
+            self.assertIn('href="https://github.com/xnoetic/calltable/pull/33"', cells)
+            self.assertIn('>#33</a>', cells)
+            self.assertIn('target="_blank" rel="noopener noreferrer"', cells)
+            self.assertIn("验证表格新增列", cells)
+            self.assertIn("重跑一次", cells)
+
+    def test_legacy_label_and_note_only_rendering_and_filtering(self):
+        self.assertIn("legacy-smoke", self.out["legacyDesc"])
+        self.assertNotIn("cell-desc", self.out["migratedDesc"])
+        self.assertIn("cell-note", self.out["migratedDesc"])
+        self.assertIn("old-smoke", self.out["migratedDesc"])
+        self.assertIn("备注", self.out["migratedDesc"])
+        self.assertIn("只填备注", self.out["noteOnlyDesc"])
+        self.assertEqual(self.out["filterByIssueNum"], 1)
+        self.assertEqual(self.out["filterByPrNum"], 1)
+        self.assertEqual(self.out["filterByNote"], 1)
+
+
 class DashboardRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -485,8 +609,11 @@ class DashboardRouteTests(unittest.TestCase):
             ctx2.exception.close()
 
     def test_state_has_fields_dashboard_reads(self):
-        job = self._api("/api/jobs", {"project": "demo", "host": "h1",
-                                      "cmd": ["true"], "label": "smoke"})
+        job = self._api("/api/jobs", {
+            "project": "demo", "host": "h1", "cmd": ["true"],
+            "issue_url": "https://github.com/xnoetic/calltable/issues/31",
+            "pr_url": "https://github.com/xnoetic/calltable/pull/33",
+            "description": "smoke check", "note": "optional note"})
         state = self._api("/api/state")
         for key in ("server_time", "version", "hosts", "running", "queued", "jobs"):
             self.assertIn(key, state)
@@ -495,9 +622,16 @@ class DashboardRouteTests(unittest.TestCase):
             self.assertIn(key, host)
         mine = next(j for j in state["queued"] + state["running"] + state["jobs"]
                     if j["id"] == job["id"])
-        for key in ("status", "project", "label", "host", "created", "started",
-                    "finished", "agent", "submitter"):
+        for key in ("status", "project", "issue_url", "pr_url", "description",
+                    "note", "host", "created", "started", "finished",
+                    "agent", "submitter"):
             self.assertIn(key, mine)
+        self.assertEqual(mine["issue_url"],
+                         "https://github.com/xnoetic/calltable/issues/31")
+        self.assertEqual(mine["pr_url"],
+                         "https://github.com/xnoetic/calltable/pull/33")
+        self.assertEqual(mine["description"], "smoke check")
+        self.assertEqual(mine["note"], "optional note")
 
 
 if __name__ == "__main__":

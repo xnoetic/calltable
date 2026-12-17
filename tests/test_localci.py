@@ -117,24 +117,33 @@ class CommandTests(unittest.TestCase):
         host = ci_local.Host(name="devpc", python="python3")
         command = ci_local.ct_command(
             host, project="calltable", slot="heavy", timeout="30m",
-            label="ci-local abc1234 devpc")
+            description="ci-local full test suite abc1234 on devpc",
+            issue_url="https://github.com/xnoetic/calltable/issues/31",
+            pr_url="https://github.com/xnoetic/calltable/pull/33",
+            note="nightly")
         self.assertEqual(command[:3], [sys.executable, "-m", "calltable"])
         self.assertEqual(command[command.index("--host") + 1], "devpc")
         self.assertEqual(command[command.index("--project") + 1], "calltable")
         self.assertEqual(command[command.index("--timeout") + 1], "30m")
-        self.assertEqual(command[command.index("--label") + 1],
-                         "ci-local abc1234 devpc")
+        self.assertEqual(command[command.index("--description") + 1],
+                         "ci-local full test suite abc1234 on devpc")
+        self.assertEqual(command[command.index("--issue") + 1],
+                         "https://github.com/xnoetic/calltable/issues/31")
+        self.assertEqual(command[command.index("--pr") + 1],
+                         "https://github.com/xnoetic/calltable/pull/33")
+        self.assertEqual(command[command.index("--note") + 1], "nightly")
+        self.assertNotIn("--label", command)
         self.assertIn("--wait", command)
         self.assertIn("--no-lock", command)
         self.assertIn("--yes", command)
         self.assertEqual(command[-3:],
                          ["bash", "-c", ci_local.remote_script("python3")])
 
-    def test_label_marks_a_dirty_worktree(self):
-        self.assertEqual(ci_local.build_label("abc1234", False, "devpc"),
-                         "ci-local abc1234 devpc")
-        self.assertEqual(ci_local.build_label("abc1234", True, "yiqipc"),
-                         "ci-local abc1234+dirty yiqipc")
+    def test_description_marks_a_dirty_worktree(self):
+        self.assertEqual(ci_local.build_description("abc1234", False, "devpc"),
+                         "ci-local full test suite abc1234 on devpc")
+        self.assertEqual(ci_local.build_description("abc1234", True, "yiqipc"),
+                         "ci-local full test suite abc1234+dirty on yiqipc")
 
 
 class LogParsingTests(unittest.TestCase):
@@ -242,7 +251,7 @@ class SummaryTests(unittest.TestCase):
 class DryRunTests(unittest.TestCase):
     def test_dry_run_prints_commands_without_submitting(self):
         if not (_REPO_ROOT / ".git").exists():
-            self.skipTest("not a git checkout; the label needs a HEAD sha")
+            self.skipTest("not a git checkout; the description needs a HEAD sha")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = ci_local.main(["--dry-run", "--hosts", "devpc=python3"])

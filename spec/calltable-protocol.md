@@ -44,7 +44,7 @@ The hub advertises what it supports in `GET /api/health`:
   "ok": true,
   "version": "0.3.0",
   "capabilities": ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                    "idempotency", "queue_hold", "base_check"],
+                    "idempotency", "queue_hold", "base_check", "job_context"],
   "webhooks": {"enabled": true, "signature_version": "v1"}
 }
 ```
@@ -269,6 +269,18 @@ Request gains three optional members plus one header:
 | `idempotency_key` | string | alternative to the `Idempotency-Key` header (§8) |
 | `Idempotency-Key` | header | preferred way to send the key |
 | `artifact_patterns` | array of strings | worktree-relative artifact globs from the repository declaration; replace the profile's `artifacts` for this job, echoed on the job (`null` when absent). At most 100 patterns, each at most 256 characters with at most 4 runs of `*`. See [`repo-declaration.md`](repo-declaration.md) |
+| `issue_url` | string | HTTP/HTTPS URL of the issue this job works on (at most 2048 chars; PR/MR URLs are rejected here). Required together with `pr_url` / `description`: at least one of `issue_url`, `pr_url`, or `description` must be non-empty |
+| `pr_url` | string | HTTP/HTTPS URL of the pull/merge request this job verifies (at most 2048 chars; issue URLs are rejected here) |
+| `description` | string | natural-language description of what this job is for (at most 500 chars; must contain alphanumeric/word characters). Required when neither `issue_url` nor `pr_url` is provided; replaces legacy `label` |
+| `note` | string | optional free-text note (at most 1000 chars); callers/agents may omit it |
+
+**Job context (`job_context` capability).** Every queued job must provide
+`issue_url` and/or `pr_url`, or a natural-language `description` when neither
+applies; `note` is optional. The legacy `label` field is no longer accepted on
+submission (`400 Bad Request` explaining the replacement); during SQLite
+migration, pre-existing rows with a non-empty `label` and empty context fields
+have their `label` copied into `note` (while retaining `label` for read-only
+compatibility).
 
 Response is `201 Created` for a new job and `200 OK` for an idempotent replay,
 with `X-Calltable-Idempotent-Replay: true` in the replay case. The body is the
@@ -465,7 +477,10 @@ starts. Consumers should ignore event types they do not know. Both the SSE
     "finished": 1762300311.2,
     "profile": "demo@runner-a",
     "group_name": "linux",
-    "label": "full gate",
+    "issue_url": "https://github.com/org/demo/issues/31",
+    "pr_url": "https://github.com/org/demo/pull/33",
+    "description": "",
+    "note": "rerun after flaky fix",
     "submitter": "devbox/me/demo@feat",
     "agent": "claude-code",
     "sha": "abc123...",
@@ -522,7 +537,8 @@ makes ticket taking safe to retry.
   are pruned.
 * The hub computes a fingerprint over the submission parameters:
   `project`, `host`, `cmd`, `base_ref`, `dirty`, resolved `slot`, resolved
-  `locks`, resolved `timeout`, `label`, and a **code identity**:
+  `locks`, resolved `timeout`, `issue_url`, `pr_url`, `description`, `note`,
+  and a **code identity**:
   * clean worktree: the commit `sha` (`commit:<sha>`);
   * dirty worktree: the snapshot's **tree hash**, sent by the client as
     `tree_sha` (`tree:<tree_sha>`). A tree hash depends only on content, not on

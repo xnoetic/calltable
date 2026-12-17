@@ -20,7 +20,8 @@ from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
 from .profiles import find_profile, load_profiles, resolve_job, resolve_host
 from .seed import SeedError, mirror_root_for, seed as seed_mirror
-from .util import host_status_label, human_bytes, human_duration, parse_duration
+from .util import (format_job_context, host_status_label, human_bytes,
+                   human_duration, parse_duration, validate_job_metadata)
 from .webhooks import validate_url
 
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "error")
@@ -112,7 +113,7 @@ def _job_line(job: dict) -> str:
             f"{(job.get('cpu_peak_cores', 0)):.2f}c "
             f"mem={_fmt_mem(job.get('mem_peak'))} "
             f"{('[' + job['agent'] + '] ') if job.get('agent') else ''}"
-            f"{job.get('label', '')}{queue}")
+            f"{format_job_context(job)}{queue}")
 
 
 def _estimate_short(queue: dict | None) -> str:
@@ -269,6 +270,14 @@ def cmd_run(config: Config, args) -> int:
     try:
         notify = _validated_webhooks(getattr(args, "notify", None) or [])
         hold_seconds = _hold_seconds(args)
+        meta = validate_job_metadata(
+            issue_url=getattr(args, "issue_url", ""),
+            pr_url=getattr(args, "pr_url", ""),
+            description=getattr(args, "description", ""),
+            note=getattr(args, "note", ""),
+            label=getattr(args, "label", ""),
+            require_context=not dry_run,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -329,6 +338,17 @@ def cmd_run(config: Config, args) -> int:
         print(f"  profile={profile.name if profile else '-'}")
         print(f"  {resolution.describe()}")
         print(f"  command={' '.join(args.command)}")
+        if meta["issue_url"]:
+            print(f"  issue={meta['issue_url']}")
+        if meta["pr_url"]:
+            print(f"  pr={meta['pr_url']}")
+        if meta["description"]:
+            print(f"  description={meta['description']}")
+        if meta["note"]:
+            print(f"  note={meta['note']}")
+        if not (meta["issue_url"] or meta["pr_url"] or meta["description"]):
+            print("  note: submitting without --dry-run requires --issue <url> "
+                  "and/or --pr <url>, or --description <text>")
         _print_sources(args, decl, host, host_source, profile, resolution,
                        explicit, artifact_patterns)
         return 0
@@ -400,7 +420,10 @@ def cmd_run(config: Config, args) -> int:
             "profile": profile.name if profile else "",
             "submitter": submitter,
             "agent": agent,
-            "label": args.label or "",
+            "issue_url": meta["issue_url"],
+            "pr_url": meta["pr_url"],
+            "description": meta["description"],
+            "note": meta["note"],
             "sha": sha,
             "base_ref": base_ref,
             "base_ref_sha": submission["base_ref_sha"],
@@ -455,6 +478,14 @@ def cmd_run(config: Config, args) -> int:
                   f"from {repoconf.DECLARATION_FILE} are not collected "
                   "(upgrade the hub)", file=sys.stderr)
     print(f"  submitter={submitter}" + (f" agent={agent}" if agent else ""))
+    if meta["issue_url"]:
+        print(f"  issue={meta['issue_url']}")
+    if meta["pr_url"]:
+        print(f"  pr={meta['pr_url']}")
+    if meta["description"]:
+        print(f"  description={meta['description']}")
+    if meta["note"]:
+        print(f"  note={meta['note']}")
     print(f"  sha={sha[:12]}{' (dirty)' if dirty else ''} "
           f"base={base[:12] if base else '-'} timeout={human_duration(timeout)}")
     if base_ref:
@@ -593,6 +624,11 @@ def _warn_old_hub(args, job: dict, hold_seconds: int) -> None:
     if hold_seconds and not job.get("hold_seconds"):
         print("warning: hub ignored --hold-while-alive (hub older than 0.3); "
               "the ticket will not expire while queued", file=sys.stderr)
+    if (any(getattr(args, field, "") for field in
+            ("issue_url", "pr_url", "description", "note"))
+            and "issue_url" not in job):
+        print("warning: hub ignored issue/pr/description/note fields "
+              "(upgrade the hub)", file=sys.stderr)
 
 
 def _cli_prefix(args) -> str:
@@ -851,7 +887,12 @@ def cmd_show(config: Config, args) -> int:
           (f" (exit {job['exit_code']})" if job.get("exit_code") is not None else ""))
     print(f"submitter {job['submitter']}")
     print(f"agent     {job.get('agent') or '-'}")
-    print(f"label     {job.get('label') or '-'}")
+    print(f"issue     {job.get('issue_url') or '-'}")
+    print(f"pr        {job.get('pr_url') or '-'}")
+    print(f"desc      {job.get('description') or '-'}")
+    print(f"note      {job.get('note') or '-'}")
+    if job.get("label") and job.get("label") != job.get("note"):
+        print(f"label     {job['label']}")
     print(f"sha       {job.get('sha') or '-'}{'  (dirty)' if job.get('dirty') else ''}")
     if job.get("base_ref"):
         print(f"base      {job['base_ref']} = "
@@ -1095,7 +1136,7 @@ def cmd_hosts(config: Config, args) -> int:
         if detail:
             print(f"    {' '.join(detail)}")
         for job in host["running"]:
-            print(f"    > {job['id']} {job['project']} {job.get('label', '')}")
+            print(f"    > {job['id']} {job['project']} {format_job_context(job)}")
     if state["queued"]:
         print("\nqueued:")
         for job in state["queued"]:
@@ -1104,7 +1145,7 @@ def cmd_hosts(config: Config, args) -> int:
                   f"locks={','.join(job.get('locks_display') or job['locks']) or '-'} "
                   f"waited={human_duration(job.get('queued_seconds', 0))} "
                   f"ahead={job.get('ahead', 0)} "
-                  f"{job.get('label', '')}")
+                  f"{format_job_context(job)}")
     return 0
 
 
@@ -1204,7 +1245,22 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--hold-timeout", default="180", metavar="DURATION",
                      help="silence before a --hold-while-alive ticket expires "
                           "(default 180s; e.g. 90s, 5m)")
-    run.add_argument("--label", default="")
+    run.add_argument("--issue", "--issue-url", dest="issue_url", default="",
+                     metavar="URL",
+                     help="issue URL this job works on (provide --issue and/or "
+                          "--pr, or --description when neither applies)")
+    run.add_argument("--pr", "--pr-url", dest="pr_url", default="",
+                     metavar="URL",
+                     help="pull request URL this job verifies (provide --issue "
+                          "and/or --pr, or --description when neither applies)")
+    run.add_argument("--description", "--desc", dest="description", default="",
+                     metavar="TEXT",
+                     help="natural-language description of what this job is "
+                          "for (required when neither --issue nor --pr is "
+                          "provided; replaces --label)")
+    run.add_argument("--note", default="", metavar="TEXT",
+                     help="optional note for this job")
+    run.add_argument("--label", default="", help=argparse.SUPPRESS)
     run.add_argument("--submitter", default="")
     run.add_argument("--agent", default="",
                      help="agent/session name (or CALLTABLE_AGENT); shown on the board")

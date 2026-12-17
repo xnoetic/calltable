@@ -86,8 +86,16 @@ def summary(event: dict) -> str:
     ]
     if duration is not None:
         parts.append(f"duration={duration:.1f}s")
-    if job.get("label"):
+    if job.get("issue_url"):
+        parts.append(f"issue={job['issue_url']}")
+    if job.get("pr_url"):
+        parts.append(f"pr={job['pr_url']}")
+    if job.get("description"):
+        parts.append(f"desc={job['description']}")
+    elif not job.get("note") and job.get("label"):
         parts.append(f"label={job['label']}")
+    if job.get("note"):
+        parts.append(f"note={job['note']}")
     if job.get("id"):
         parts.append(str(job["id"]))
     if event.get("dashboard_url"):

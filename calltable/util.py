@@ -8,6 +8,7 @@ import re
 import socket
 import sys
 import time
+import urllib.parse
 import uuid
 
 # ---------------------------------------------------------------- 时间与 ID
@@ -176,6 +177,169 @@ def host_status_label(host: dict) -> str:
         return ON_DEMAND_STATUS_LABELS.get(str(host.get("status") or ""),
                                            fallback)
     return fallback
+
+
+# ---------------------------------------------------------------- 任务上下文
+
+MAX_REF_URL_LENGTH = 2048
+MAX_JOB_DESCRIPTION_LENGTH = 500
+MAX_JOB_NOTE_LENGTH = 1000
+
+_PR_PATH_RE = re.compile(
+    r"/(?:pull|pulls|merge_requests|pull-requests)/\d+(?:/|$)", re.IGNORECASE)
+_ISSUE_PATH_RE = re.compile(
+    r"/(?:-/)?issues/\d+(?:/|$)", re.IGNORECASE)
+_REF_NUMERIC_PATH_RE = re.compile(
+    r"/(?:issues|issue|pull|pulls|merge_requests|pull-requests|pr|mr)/(\d+)(?:/|$)",
+    re.IGNORECASE)
+_REF_KEY_PATH_RE = re.compile(
+    r"/(?:issue|issues|browse|ticket|tickets)/([A-Za-z][A-Za-z0-9]*-\d+)(?:/|$)",
+    re.IGNORECASE)
+_REF_STANDALONE_KEY_RE = re.compile(r"/([A-Z][A-Z0-9]{1,15}-\d+)(?:/|$)")
+_REF_KEY_VALUE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*-\d+$")
+
+
+def validate_ref_url(url, *, kind: str) -> str:
+    """校验 issue_url / pr_url：只允许 http/https，无空白/控制字符，防止填反。"""
+    if url is None:
+        return ""
+    if not isinstance(url, str):
+        raise ValueError(f"{kind} must be a string")
+    text = url.strip()
+    if not text:
+        return ""
+    if len(text) > MAX_REF_URL_LENGTH:
+        raise ValueError(
+            f"{kind} must be at most {MAX_REF_URL_LENGTH} characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(
+            f"{kind} must be a valid http/https URL without spaces: {text!r}")
+    parsed = urllib.parse.urlparse(text)
+    if (parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+            or not parsed.hostname):
+        raise ValueError(f"{kind} must be a valid http/https URL: {text!r}")
+    path = parsed.path or ""
+    if kind == "issue_url" and _PR_PATH_RE.search(path):
+        raise ValueError(
+            f"issue_url looks like a PR/MR URL ({text!r}); "
+            "pass it as pr_url (--pr) instead")
+    if kind == "pr_url" and _ISSUE_PATH_RE.search(path):
+        raise ValueError(
+            f"pr_url looks like an issue URL ({text!r}); "
+            "pass it as issue_url (--issue) instead")
+    return text
+
+
+def validate_job_text(value, *, field: str, max_length: int) -> str:
+    """校验任务自然语言说明或备注。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL bytes")
+    text = value.strip()
+    if len(text) > max_length:
+        raise ValueError(
+            f"{field} must be at most {max_length} characters, got {len(text)}")
+    return text
+
+
+def validate_job_metadata(*, issue_url="", pr_url="", description="",
+                          note="", label="",
+                          require_context: bool = True) -> dict[str, str]:
+    """校验排队任务的上下文：issue/PR URL 或自然语言说明，以及可选备注。
+
+    旧的 ``label`` 已被替代；任何非空 ``label`` 都会被明确拒绝并给出新参数提示。
+    """
+    if label is not None and not isinstance(label, str):
+        raise ValueError(
+            "label has been replaced; pass issue_url (--issue) and/or "
+            "pr_url (--pr), or a natural-language description (--description) "
+            "when neither applies (optional: note / --note)")
+    if str(label or "").strip():
+        raise ValueError(
+            "label has been replaced; pass issue_url (--issue) and/or "
+            "pr_url (--pr), or a natural-language description (--description) "
+            "when neither applies (optional: note / --note)")
+    clean_issue = validate_ref_url(issue_url, kind="issue_url")
+    clean_pr = validate_ref_url(pr_url, kind="pr_url")
+    clean_desc = validate_job_text(
+        description, field="description",
+        max_length=MAX_JOB_DESCRIPTION_LENGTH)
+    clean_note = validate_job_text(
+        note, field="note", max_length=MAX_JOB_NOTE_LENGTH)
+    if clean_desc and not any(ch.isalnum() for ch in clean_desc):
+        raise ValueError(
+            "description must describe the task in natural language "
+            "(not just punctuation)")
+    if require_context and not (clean_issue or clean_pr or clean_desc):
+        raise ValueError(
+            "each queued job must include issue_url (--issue) and/or "
+            "pr_url (--pr), or a natural-language description (--description) "
+            "when neither applies")
+    return {
+        "issue_url": clean_issue,
+        "pr_url": clean_pr,
+        "description": clean_desc,
+        "note": clean_note,
+    }
+
+
+def extract_ref_number(url: str) -> str:
+    """从 issue / PR URL 提取简洁编号（如 ``#31``、``ENG-123``）；提取不到返回空串。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    path = (parsed.path or "").rstrip("/")
+    match = _REF_NUMERIC_PATH_RE.search(path)
+    if match:
+        return f"#{match.group(1)}"
+    match = _REF_KEY_PATH_RE.search(path)
+    if match:
+        return match.group(1).upper()
+    match = _REF_STANDALONE_KEY_RE.search(path)
+    if match:
+        return match.group(1)
+    match = re.search(r"/(\d+)$", path)
+    if match:
+        return f"#{match.group(1)}"
+    query = urllib.parse.parse_qs(parsed.query)
+    for key in ("id", "issue", "pr", "ticket"):
+        values = query.get(key) or []
+        if not values:
+            continue
+        val = values[0].strip()
+        if val.isdigit():
+            return f"#{val}"
+        if _REF_KEY_VALUE_RE.fullmatch(val):
+            return val.upper()
+    return ""
+
+
+def format_job_context(job: dict) -> str:
+    """单行 CLI 摘要：优先展示 issue / PR 编号与任务说明，兼容旧库的 label。"""
+    parts: list[str] = []
+    issue_url = str(job.get("issue_url") or "").strip()
+    pr_url = str(job.get("pr_url") or "").strip()
+    desc = " ".join(str(job.get("description") or "").split())
+    note = " ".join(str(job.get("note") or "").split())
+    legacy = " ".join(str(job.get("label") or "").split())
+    if issue_url:
+        parts.append(f"issue:{extract_ref_number(issue_url) or issue_url}")
+    if pr_url:
+        parts.append(f"pr:{extract_ref_number(pr_url) or pr_url}")
+    if desc:
+        parts.append(desc)
+    elif not parts and not note and legacy:
+        parts.append(legacy)
+    if note and not desc:
+        parts.append(f"({note})")
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------- 小工具

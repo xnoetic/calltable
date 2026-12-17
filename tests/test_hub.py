@@ -64,6 +64,7 @@ class HubTests(unittest.TestCase):
         self.assertEqual(resolved, path.resolve())
         job = self.hub.create_job({
             "project": "demo", "host": "h1", "cmd": ["true"],
+            "description": "bundle acceptance test",
             "sha": self.head, "bundle_id": bundle_id})
         self.assertIsNotNone(self.hub.store.job_bundle(job["id"]))
 
@@ -138,6 +139,7 @@ class HubTests(unittest.TestCase):
         self.hub.config.raw["hosts"]["h2"] = {"slots": {"heavy": 1, "light": 2}}
         self._write_profile("demo@h2")
         job = self.hub.create_job({"project": "demo", "host": "linux",
+                                   "description": "group targets test",
                                    "cmd": ["true"]})
         self.assertEqual(job["group_name"], "linux")
         self.assertEqual(job["targets"], ["h1", "h2"])
@@ -160,6 +162,7 @@ class HubTests(unittest.TestCase):
     def _submit(self, host: str, project: str = "demo") -> dict:
         return self.hub.create_job({"project": project, "host": host,
                                     "cmd": ["true"],
+                                    "description": "hub test",
                                     "client_version": __version__})
 
     def test_provider_host_joins_a_group_only_with_its_own_profile(self):
@@ -236,6 +239,7 @@ class HubTests(unittest.TestCase):
         self._write_profile("demo@h2")
         job = self.hub.create_job({"project": "demo", "host": "linux",
                                    "cmd": ["true"],
+                                   "description": "group lock display",
                                    "client_version": __version__,
                                    "locks": ["fullgate@{host}"]})
         self.assertEqual(job["locks_display"], ["fullgate@{h1|h2}"])
@@ -333,6 +337,7 @@ class HubTests(unittest.TestCase):
         self.hub.profiles = load_profiles(self.root / "profiles")
 
         job = self.hub.create_job({"project": "g", "host": "linux",
+                                   "description": "per-host profile",
                                    "cmd": ["true"]})
         # h1 离线 → 由 h2 领取，profile 必须解析成 g@h2
         with self.hub.store.lock:
@@ -357,6 +362,7 @@ class HubTests(unittest.TestCase):
             "artifacts": []}), encoding="utf-8")
         self.hub.profiles = load_profiles(self.root / "profiles")
         job = self.hub.create_job({"project": "demo", "host": "h1",
+                                   "description": "resource tier override",
                                    "cmd": ["true"]})
         self.hub.store.heartbeat("h1", "w1", [])
         claimed = self.hub.store.claim("h1", "w1")
@@ -378,6 +384,7 @@ class HubTests(unittest.TestCase):
             "name": "*@h1", "slot": "heavy", "locks": ["box@{host}"],
             "timeout": "5m", "env": {"WHERE": "h1-any"}})
         job = self.hub.create_job({"project": "wild", "host": "h1",
+                                   "description": "host wildcard",
                                    "cmd": ["true"]})
         self.assertEqual(job["profile"], "*@h1")
         self.assertEqual(job["slot"], "heavy")
@@ -385,6 +392,7 @@ class HubTests(unittest.TestCase):
         self.assertEqual(job["timeout"], 300)
         # 有专属 profile 的项目仍然用自己的（project@host 优先于 *@host）。
         own = self.hub.create_job({"project": "demo", "host": "h1",
+                                   "description": "own profile",
                                    "cmd": ["true"]})
         self.assertEqual(own["profile"], "demo@h1")
         self.assertEqual(own["slot"], "light")
@@ -393,6 +401,7 @@ class HubTests(unittest.TestCase):
         self._wildcard_profile("any@any.json", {
             "name": "*@*", "slot": "heavy", "timeout": "7m"})
         job = self.hub.create_job({"project": "wild", "host": "h1",
+                                   "description": "global wildcard",
                                    "cmd": ["true"]})
         self.assertEqual(job["profile"], "*@*")
         self.assertEqual(job["slot"], "heavy")
@@ -409,12 +418,16 @@ class HubTests(unittest.TestCase):
         self._wildcard_profile("any@any.json", {
             "name": "*@*", "slot": "light", "timeout": "4m"})
         on_h1 = self.hub.create_job({"project": "p", "host": "h1",
+                                     "description": "wildcard p@h1",
                                      "cmd": ["true"]})
         on_h2 = self.hub.create_job({"project": "p", "host": "h2",
+                                     "description": "wildcard p@h2",
                                      "cmd": ["true"]})
         other_h1 = self.hub.create_job({"project": "other", "host": "h1",
+                                        "description": "wildcard other@h1",
                                         "cmd": ["true"]})
         other_h2 = self.hub.create_job({"project": "other", "host": "h2",
+                                        "description": "wildcard other@h2",
                                         "cmd": ["true"]})
         # 优先级：project@host > project@* > *@host > *@*
         self.assertEqual((on_h1["profile"], on_h1["slot"], on_h1["timeout"]),
@@ -450,6 +463,7 @@ class HubTests(unittest.TestCase):
                 "env": {"WHERE": host}, "env_files": [f"/etc/{host}.sh"],
                 "setup": [f"echo {host}"]})
         job = self.hub.create_job({"project": "wild", "host": "linux",
+                                   "description": "re-resolve wildcard",
                                    "cmd": ["true"]})
         self.assertEqual(job["profile"], "*@h1")
         payload = self.hub._exec_payload(self._claim_on_h2(job))
@@ -469,6 +483,7 @@ class HubTests(unittest.TestCase):
             "name": "*@h1", "slot": "light",
             "env": {"WHERE": "h1"}, "env_files": ["/etc/h1.sh"]})
         job = self.hub.create_job({"project": "wild", "host": "linux",
+                                   "description": "no wildcard carry over",
                                    "cmd": ["true"]})
         self.assertEqual(job["profile"], "*@h1")
         self.assertEqual(job["targets"], ["h1"])
@@ -482,6 +497,7 @@ class HubTests(unittest.TestCase):
         self.assertEqual(self.hub._exec_payload(stray)["profile_data"], {})
         # 项目自己的 profile 记在任务上时照旧沿用（demo@h1 不是通配）。
         own = self.hub.create_job({"project": "demo", "host": "h1",
+                                   "description": "own profile kept",
                                    "cmd": ["true"]})
         self.assertEqual(self.hub.hub_profile(dict(own, host="h2")).name,
                          "demo@h1")
@@ -509,16 +525,19 @@ class HubTests(unittest.TestCase):
                        "locks": ["gate@{host}"], "timeout": "3h",
                        "memory_max": "16G"}]})
         gate = self.hub.create_job({"project": "gated", "host": "h1",
+                                    "description": "rules gate",
                                     "cmd": ["bash", "build/verify.sh"]})
         self.assertEqual(gate["slot"], "heavy")
         self.assertEqual(gate["locks"], ["gate@{host}"])
         self.assertEqual(gate["timeout"], 3 * 3600)
         unit = self.hub.create_job({"project": "gated", "host": "h1",
+                                    "description": "rules unit",
                                     "cmd": ["dotnet", "test", "x.csproj"]})
         self.assertEqual(unit["slot"], "light")
         self.assertEqual(unit["locks"], [])
         self.assertEqual(unit["timeout"], 3600)
         override = self.hub.create_job({"project": "gated", "host": "h1",
+                                        "description": "rules override",
                                         "cmd": ["bash", "build/verify.sh"],
                                         "client_version": __version__,
                                         "slot": "light", "timeout": 120,
@@ -537,6 +556,7 @@ class HubTests(unittest.TestCase):
         # timeout=3h。hub 必须忽略它们，按 rules 重算。
         legacy = self.hub.create_job({
             "project": "gated", "host": "h1",
+            "description": "legacy client test",
             "cmd": ["bash", "build/verify.sh"],
             "slot": "light", "locks": [], "timeout": 10800})
         self.assertEqual(legacy["slot"], "heavy")
@@ -545,11 +565,13 @@ class HubTests(unittest.TestCase):
         # 没带版本的请求同样按老客户端处理。
         unknown = self.hub.create_job({
             "project": "gated", "host": "h1",
+            "description": "unknown client test",
             "cmd": ["bash", "build/verify.sh"], "slot": "light"})
         self.assertEqual(unknown["slot"], "heavy")
         # 新客户端显式值仍然优先。
         modern = self.hub.create_job({
             "project": "gated", "host": "h1",
+            "description": "modern client test",
             "cmd": ["bash", "build/verify.sh"],
             "client_version": __version__, "slot": "light"})
         self.assertEqual(modern["slot"], "light")
@@ -560,6 +582,7 @@ class HubTests(unittest.TestCase):
             "rules": [{"match": "gate", "slot": "heavy",
                        "locks": ["gate@{host}"], "memory_max": "16G"}]})
         gate = self.hub.create_job({"project": "gated", "host": "h1",
+                                    "description": "rule memory max",
                                     "cmd": ["bash", "gate.sh"]})
         self.hub.store.heartbeat("h1", "w1", [])
         claimed = self.hub.store.claim("h1", "w1")
@@ -573,6 +596,7 @@ class HubTests(unittest.TestCase):
             "slot": "light", "memory_max": "6G",
             "rules": [{"match": "gate", "slot": "heavy", "locks": []}]})
         gate = self.hub.create_job({"project": "mixed", "host": "h1",
+                                    "description": "profile memory own slot",
                                     "cmd": ["bash", "gate.sh"]})
         self.hub.store.heartbeat("h1", "w1", [])
         claimed = self.hub.store.claim("h1", "w1")
@@ -595,6 +619,7 @@ class HubTests(unittest.TestCase):
     def _payload_on(self, host: str, cmd=("true",), project="demo",
                     slot=None) -> dict:
         body = {"project": project, "host": host, "cmd": list(cmd),
+                "description": "host tier payload test",
                 "client_version": __version__}
         if slot:
             body["slot"] = slot
@@ -684,6 +709,7 @@ class HubTests(unittest.TestCase):
         for _ in range(3):
             jobs.append(self.hub.create_job({
                 "project": "demo", "host": "h1", "slot": "heavy",
+                "description": "queue visibility test",
                 "cmd": ["true"]}))
         info = self.hub.with_queue_info(self.hub.store.jobs(status="queued"))
         by_id = {job["id"]: job for job in info}
@@ -698,6 +724,7 @@ class HubTests(unittest.TestCase):
             "slot": "light", "artifacts": []}), encoding="utf-8")
         self.hub.profiles = load_profiles(self.root / "profiles")
         job = self.hub.create_job({"project": "demo", "host": "h1",
+                                   "description": "verbatim project name",
                                    "cmd": ["true"]})
         self.assertEqual(job["project"], "demo")
         self.assertNotIn("notice", job)
@@ -713,6 +740,7 @@ class HubTests(unittest.TestCase):
         bundle_id, bundle_path, _ = self._bundle()
         job = self.hub.create_job({
             "project": "demo", "host": "h1", "cmd": ["true"],
+            "description": "janitor purge test",
             "sha": self.head, "bundle_id": bundle_id})
         self.hub.store.finish(job["id"], status="succeeded", exit_code=0,
                               cleanup_at=time.time() - 5)
@@ -846,6 +874,7 @@ class BaseCheckTests(unittest.TestCase):
                 base_ref: str = "origin/main") -> dict:
         return self.hub.create_job({
             "project": project, "host": "h1", "cmd": ["true"], "sha": sha,
+            "description": "base check test",
             "base_ref": base_ref, "base_ref_sha": base_sha,
             "bundle_id": bundle_id})
 
@@ -906,6 +935,7 @@ class BaseCheckTests(unittest.TestCase):
         try:
             body = json.dumps({
                 "project": "demo", "host": "h1", "cmd": ["true"],
+                "description": "http base check test",
                 "sha": self.feature, "base_ref": "origin/main",
                 "base_ref_sha": self.new_main, "bundle_id": bundle,
                 "client_version": __version__}).encode()
@@ -962,6 +992,158 @@ class HubServerTests(unittest.TestCase):
         self.assertEqual(make({"hub_extra_binds": "10.0.0.5"}).hub_extra_binds,
                          ["10.0.0.5"])
         self.assertEqual(make({}).hub_extra_binds, [])
+
+
+class JobContextTests(unittest.TestCase):
+    """排队任务上下文校验：issue/PR URL、自然语言说明、可选备注及编号提取。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.config = make_config(self.root, hosts={
+            "h1": {"slots": {"heavy": 1, "light": 2}}})
+        self.hub = Hub(self.config)
+
+    def tearDown(self):
+        self.hub.close()
+        self.hub.store.close()
+        self.tmp.cleanup()
+
+    def _base(self, **extra) -> dict:
+        body = {"project": "demo", "host": "h1", "cmd": ["true"],
+                "client_version": __version__}
+        body.update(extra)
+        return body
+
+    def test_requires_issue_pr_or_description(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.hub.create_job(self._base())
+        self.assertIn("issue_url", str(ctx.exception))
+        self.assertIn("description", str(ctx.exception))
+        # 只有备注不算任务说明
+        with self.assertRaises(ValueError):
+            self.hub.create_job(self._base(note="仅备注不行"))
+
+    def test_legacy_label_is_rejected_with_replacement_hint(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.hub.create_job(self._base(label="old label"))
+        msg = str(ctx.exception)
+        self.assertIn("replaced", msg)
+        self.assertIn("--issue", msg)
+        self.assertIn("--description", msg)
+
+    def test_accepts_issue_only_pr_only_both_and_description_only(self):
+        j1 = self.hub.create_job(self._base(
+            issue_url="https://github.com/xnoetic/calltable/issues/31"))
+        self.assertEqual(j1["issue_url"],
+                         "https://github.com/xnoetic/calltable/issues/31")
+        self.assertEqual(j1["pr_url"], "")
+        self.assertEqual(j1["description"], "")
+        self.assertEqual(j1["note"], "")
+
+        j2 = self.hub.create_job(self._base(
+            pr_url="https://github.com/xnoetic/calltable/pull/33"))
+        self.assertEqual(j2["pr_url"],
+                         "https://github.com/xnoetic/calltable/pull/33")
+        self.assertEqual(j2["issue_url"], "")
+
+        j3 = self.hub.create_job(self._base(
+            issue_url="https://github.com/xnoetic/calltable/issues/31",
+            pr_url="https://github.com/xnoetic/calltable/pull/33/files",
+            description="验证并发镜像修复",
+            note="第二次重跑"))
+        self.assertEqual(j3["description"], "验证并发镜像修复")
+        self.assertEqual(j3["note"], "第二次重跑")
+
+        j4 = self.hub.create_job(self._base(
+            description="例行回归检查全套单元测试"))
+        self.assertEqual(j4["description"], "例行回归检查全套单元测试")
+        self.assertEqual(j4["note"], "")
+
+    def test_rejects_bad_urls_swapped_urls_and_punctuation_only_description(self):
+        for bad in ("#31", "javascript:alert(1)", "ftp://example.com/issues/1",
+                    "https://github.com/a/b/issues/1 extra"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.hub.create_job(self._base(issue_url=bad))
+                with self.assertRaises(ValueError):
+                    self.hub.create_job(self._base(pr_url=bad))
+        # PR 链接误填到 issue_url，或 issue 链接误填到 pr_url
+        with self.assertRaises(ValueError) as ctx:
+            self.hub.create_job(self._base(
+                issue_url="https://github.com/xnoetic/calltable/pull/33"))
+        self.assertIn("--pr", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            self.hub.create_job(self._base(
+                pr_url="https://github.com/xnoetic/calltable/issues/31"))
+        self.assertIn("--issue", str(ctx.exception))
+        # 纯标点不能充当自然语言说明
+        for bad_desc in ("   ", "---", "..."):
+            with self.assertRaises(ValueError):
+                self.hub.create_job(self._base(description=bad_desc))
+        # 非字符串拒绝
+        with self.assertRaises(ValueError):
+            self.hub.create_job(self._base(issue_url=123))
+
+    def test_extract_ref_number_and_format_context(self):
+        from calltable.util import extract_ref_number, format_job_context
+
+        cases = [
+            ("https://github.com/xnoetic/calltable/issues/31", "#31"),
+            ("https://github.com/xnoetic/calltable/issues/31#issuecomment-9", "#31"),
+            ("https://github.com/xnoetic/calltable/pull/33", "#33"),
+            ("https://github.com/xnoetic/calltable/pull/33/files", "#33"),
+            ("https://gitlab.com/org/sub/repo/-/issues/42", "#42"),
+            ("https://gitlab.com/org/sub/repo/-/merge_requests/99/diffs", "#99"),
+            ("https://gitea.example.com/org/repo/pulls/7", "#7"),
+            ("https://bitbucket.org/org/repo/pull-requests/15", "#15"),
+            ("https://linear.app/acme/issue/ENG-123/add-feature", "ENG-123"),
+            ("https://acme.atlassian.net/browse/PROJ-456", "PROJ-456"),
+            ("https://tracker.internal/tickets/88", "#88"),
+            ("https://tracker.internal/view?id=77", "#77"),
+            ("https://tracker.internal/custom", ""),
+            ("javascript:alert(1)", ""),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(extract_ref_number(url), expected)
+
+        self.assertEqual(
+            format_job_context({
+                "issue_url": "https://github.com/org/repo/issues/31",
+                "pr_url": "https://github.com/org/repo/pull/33",
+                "note": "rerun",
+            }),
+            "issue:#31 pr:#33 (rerun)")
+        self.assertEqual(
+            format_job_context({"label": "legacy-job"}),
+            "legacy-job")
+
+    def test_idempotency_fingerprint_covers_issue_pr_description_and_note(self):
+        from calltable.db import IdempotencyConflict
+
+        first = self.hub.create_job(self._base(
+            issue_url="https://github.com/org/repo/issues/31",
+            pr_url="https://github.com/org/repo/pull/33",
+            note="v1",
+            idempotency_key="ctx-key"))
+        replay = self.hub.create_job(self._base(
+            issue_url="https://github.com/org/repo/issues/31",
+            pr_url="https://github.com/org/repo/pull/33",
+            note="v1",
+            idempotency_key="ctx-key"))
+        self.assertEqual(first["id"], replay["id"])
+        for mutated in (
+            dict(issue_url="https://github.com/org/repo/issues/32",
+                 pr_url="https://github.com/org/repo/pull/33", note="v1"),
+            dict(issue_url="https://github.com/org/repo/issues/31",
+                 pr_url="https://github.com/org/repo/pull/34", note="v1"),
+            dict(issue_url="https://github.com/org/repo/issues/31",
+                 pr_url="https://github.com/org/repo/pull/33", note="v2"),
+        ):
+            with self.assertRaises(IdempotencyConflict):
+                self.hub.create_job(self._base(idempotency_key="ctx-key",
+                                               **mutated))
 
 
 if __name__ == "__main__":

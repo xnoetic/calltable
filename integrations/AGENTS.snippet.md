@@ -10,8 +10,13 @@ repository that uses calltable. It is the short version of
 The verification queue is a restaurant. You take a ticket, you wait, you get
 called. Do not stand at the counter asking "is it ready?" in a loop.
 
-1. Submit with a receipt and detach:
-   `ct run --detach --project <p> --host <group-or-host> --label "<what>" -- <cmd...>`
+1. Submit with a receipt and detach. Every queued job must carry the issue
+   and/or PR URL it works on (`--issue` / `--pr`); when neither applies,
+   describe the task in natural language with `--description` (which replaces
+   the old `--label`). Optionally add `--note` for extra context:
+   `ct run --detach --project <p> --host <group-or-host> --issue <url> --pr <url> [--note "<note>"] -- <cmd...>`
+   (or when there is no issue/PR:
+   `ct run --detach --project <p> --host <group-or-host> --description "<what this job is for>" -- <cmd...>`).
    The receipt prints the job id, queue position, and (when enough history
    exists) the estimated wait and run time. Record the job id.
 2. Then block once, in the background:

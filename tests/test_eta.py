@@ -202,8 +202,10 @@ class EstimateTests(unittest.TestCase):
             "h1": {"slots": {"light": 1}}})
         hub = Hub(config)
         try:
-            hub.create_job({"project": "demo", "host": "h1", "cmd": ["true"]})
+            hub.create_job({"project": "demo", "host": "h1", "cmd": ["true"],
+                            "description": "eta first"})
             second = hub.create_job({"project": "demo", "host": "h1",
+                                     "description": "eta second",
                                      "cmd": ["true"]})
             enriched = hub.with_queue_info([second])[0]
             self.assertEqual(enriched["ahead"], 1)

@@ -955,5 +955,103 @@ class PlatformImportTests(unittest.TestCase):
             importlib.import_module(name)
 
 
+class JobContextCliTests(unittest.TestCase):
+    """CLI 对 --issue / --pr / --description / --note 的校验与展示。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "t@e")
+        git(self.repo, "config", "user.name", "t")
+        (self.repo / "a").write_text("a", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "init")
+        self.config = make_config(self.root / "cfg",
+                                  hosts={"h1": {"slots": {"light": 1}}})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, *argv):
+        import contextlib
+        import io
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["cli", "run", "--config", str(self.config.path),
+                             "--repo", str(self.repo), "--project", "demo",
+                             "--host", "h1", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_missing_context_fails_before_talking_to_hub(self):
+        code, _, err = self._run("--", "true")
+        self.assertEqual(code, 2)
+        self.assertIn("--issue", err)
+        self.assertIn("--description", err)
+
+    def test_legacy_label_flag_fails_with_clear_migration_hint(self):
+        code, _, err = self._run("--label", "old", "--", "true")
+        self.assertEqual(code, 2)
+        self.assertIn("replaced", err)
+        self.assertIn("--description", err)
+
+    def test_dry_run_displays_context_and_rejects_bad_urls(self):
+        code, out, err = self._run(
+            "--dry-run",
+            "--issue-url", "https://github.com/xnoetic/calltable/issues/31",
+            "--pr-url", "https://github.com/xnoetic/calltable/pull/33",
+            "--desc", "验证上下文展示",
+            "--note", "可选备注",
+            "--", "true")
+        self.assertEqual(code, 0, err)
+        self.assertIn("issue=https://github.com/xnoetic/calltable/issues/31", out)
+        self.assertIn("pr=https://github.com/xnoetic/calltable/pull/33", out)
+        self.assertIn("description=验证上下文展示", out)
+        self.assertIn("note=可选备注", out)
+
+        code, _, err = self._run("--dry-run", "--issue", "not-a-url", "--", "true")
+        self.assertEqual(code, 2)
+        self.assertIn("issue_url", err)
+
+    def test_show_and_ls_format_issue_pr_description_and_note(self):
+        import argparse
+        import contextlib
+        import io
+
+        job = {
+            "id": "job-20261217120000-abcdef",
+            "project": "demo", "host": "h1", "slot": "light",
+            "status": "queued", "submitter": "dev/u/demo@main",
+            "agent": "codex",
+            "issue_url": "https://github.com/xnoetic/calltable/issues/31",
+            "pr_url": "https://github.com/xnoetic/calltable/pull/33",
+            "description": "修复并发准备",
+            "note": "仅验单测",
+            "sha": "a" * 40, "locks": [], "cmd": ["pytest"],
+            "created": 1765944000.0, "queued_seconds": 5, "ahead": 0,
+        }
+        fake = mock.Mock()
+        fake.get_json.return_value = job
+        out = io.StringIO()
+        with mock.patch.object(cli, "_client", return_value=fake), \
+                contextlib.redirect_stdout(out):
+            cli.cmd_show(None, argparse.Namespace(
+                id=job["id"], json=False, hub=None, token=None))
+        shown = out.getvalue()
+        self.assertIn("issue     https://github.com/xnoetic/calltable/issues/31", shown)
+        self.assertIn("pr        https://github.com/xnoetic/calltable/pull/33", shown)
+        self.assertIn("desc      修复并发准备", shown)
+        self.assertIn("note      仅验单测", shown)
+        self.assertNotIn("label     ", shown)
+
+        line = cli._job_line(job)
+        self.assertIn("issue:#31", line)
+        self.assertIn("pr:#33", line)
+        self.assertIn("修复并发准备", line)
+
+
 if __name__ == "__main__":
     unittest.main()

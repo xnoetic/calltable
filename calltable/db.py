@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     submitter        TEXT NOT NULL DEFAULT '',
     agent            TEXT NOT NULL DEFAULT '',
     label            TEXT NOT NULL DEFAULT '',
+    issue_url        TEXT NOT NULL DEFAULT '',
+    pr_url           TEXT NOT NULL DEFAULT '',
+    description      TEXT NOT NULL DEFAULT '',
+    note             TEXT NOT NULL DEFAULT '',
     sha              TEXT NOT NULL DEFAULT '',
     base_ref         TEXT NOT NULL DEFAULT '',
     base_ref_sha     TEXT NOT NULL DEFAULT '',
@@ -227,6 +231,11 @@ MIGRATIONS = [
     # 仓库声明 .calltable.json 的产物 glob（JSON 数组）；空串表示没声明，
     # 沿用 hub profile 的 artifacts。
     ("jobs", "artifact_patterns", "TEXT NOT NULL DEFAULT ''"),
+    # 任务上下文：issue/PR URL、无链接时的自然语言任务说明、以及可选备注。
+    ("jobs", "issue_url", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "pr_url", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "description", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "note", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 #: provider 预留任务时写进 ``jobs.worker`` 的占位前缀；执行器 attach 后替换。
@@ -317,6 +326,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    # 历史已写标签的任务同步为备注（幂等，仅补齐新字段仍为空的旧行）。
+    conn.execute(
+        "UPDATE jobs SET note = label "
+        "WHERE label != '' AND note = '' AND description = '' "
+        "AND issue_url = '' AND pr_url = ''"
+    )
 
 
 class IdempotencyConflict(ValueError):
@@ -656,7 +671,9 @@ class Store:
     # ------------------------------------------------------------ jobs
     def create_job(self, *, project: str, host: str, slot: str, locks: list[str],
                    cmd: list[str], profile: str = "", submitter: str = "",
-                   agent: str = "", label: str = "", sha: str = "",
+                   agent: str = "", label: str = "", issue_url: str = "",
+                   pr_url: str = "", description: str = "", note: str = "",
+                   sha: str = "",
                    base_ref: str = "", base_ref_sha: str = "",
                    base_sha: str = "", dirty: bool = False,
                    timeout: int = 10800, bundle_id: str = "",
@@ -682,13 +699,15 @@ class Store:
                         replay_id = ""
                 self.conn.execute(
                     """INSERT INTO jobs(id, project, host, slot, locks, cmd, profile,
-                           submitter, agent, label, sha, base_ref, base_ref_sha,
+                           submitter, agent, label, issue_url, pr_url,
+                           description, note, sha, base_ref, base_ref_sha,
                            base_sha, dirty, status, created, timeout, bundle_id,
                            group_name, targets, webhooks, hold_seconds,
                            last_hold, idempotency_key, artifact_patterns)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, project, host, slot, json_dumps(locks), json_dumps(cmd),
-                     profile, submitter, agent, label, sha, base_ref, base_ref_sha,
+                     profile, submitter, agent, label, issue_url, pr_url,
+                     description, note, sha, base_ref, base_ref_sha,
                      base_sha, 1 if dirty else 0, QUEUED, now(), timeout, bundle_id,
                      group_name, json_dumps(targets or [host]),
                      json_dumps(webhooks or []), int(hold_seconds or 0),
@@ -762,6 +781,10 @@ class Store:
         data["cancel_requested"] = bool(data["cancel_requested"])
         data["needs_reconcile"] = bool(data.get("needs_reconcile"))
         data["purged"] = bool(data.get("purged"))
+        data["issue_url"] = data.get("issue_url") or ""
+        data["pr_url"] = data.get("pr_url") or ""
+        data["description"] = data.get("description") or ""
+        data["note"] = data.get("note") or ""
         data["requeue_note"] = data.get("requeue_note") or ""
         patterns = data.get("artifact_patterns") or ""
         data["artifact_patterns"] = json_loads(patterns, None) if patterns else None

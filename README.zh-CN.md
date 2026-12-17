@@ -360,7 +360,10 @@ ct run    给工作区做快照并提交任务
           --project P --host H|--platform linux|windows|macos
             （仓库里有 .calltable.json 时两者都可省略）
           --slot S --lock L（可重复） --no-lock
-          --timeout 3h --label TEXT --agent NAME
+          --issue URL --pr URL --description TEXT --note TEXT
+            （必须带 --issue 和/或 --pr，都没有时必须用 --description 自然语言描述，
+             替代旧的 --label；--note 为可选备注）
+          --timeout 3h --agent NAME
           --base-ref origin/main | --no-base-ref
             （提交必须包含基线，否则拒绝验收）
           --notify URL（可重复，0.3：带签名的 job.started/finished）
@@ -395,7 +398,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 
 ### 幂等取号 (0.3)
 
-`ct run --idempotency-key <key>`（或 HTTP 头 `Idempotency-Key`）让重试的提交在 hub 的时间窗口内（默认 24 小时）复用同一个任务。key 相同、参数相同（project、host、cmd、base ref、slot、locks、timeout、label）**并且代码内容相同**时，返回原来的任务，不会重新排队。代码身份在工作区干净时是提交 sha，有改动时是快照的 tree hash。所以网络故障后的重试（内容不变）会复用原来的号，内容变了则返回 `409` 并说明冲突。详见 spec §8。
+`ct run --idempotency-key <key>`（或 HTTP 头 `Idempotency-Key`）让重试的提交在 hub 的时间窗口内（默认 24 小时）复用同一个任务。key 相同、参数相同（project、host、cmd、base ref、slot、locks、timeout、issue_url、pr_url、description、note）**并且代码内容相同**时，返回原来的任务，不会重新排队。代码身份在工作区干净时是提交 sha，有改动时是快照的 tree hash。所以网络故障后的重试（内容不变）会复用原来的号，内容变了则返回 `409` 并说明冲突。详见 spec §8。
 
 ### 排队心跳 (0.3)
 
@@ -414,6 +417,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 说明：
 
 * 提交者默认是 `<host>/<user>/<repo>@<branch>`；`--agent`（或 `CALLTABLE_AGENT`）单独存一份，方便区分不同会话。
+* 所有排队的任务必须带上正在处理的 `--issue <url>` 和/或 `--pr <url>`；如果都没有，必须用 `--description "<说明>"` 以自然语言描述这是什么任务（替代旧的 `--label`）。另外可用 `--note "<备注>"` 填写可选备注。Web 看板的排队表与任务表分别以独立列展示 Issue 与 PR 编号并带超链接。
 * `ct run` 只读你的工作区：它用临时的 `GIT_INDEX_FILE` 生成快照，`.git/index`、`HEAD` 和工作树都保持原样。
 * 提交的提交必须已经包含基线（默认 `origin/main`）。`ct run` 会只读地问一次远端 `main` 现在在哪（`git ls-remote`），hub 再用自己的镜像和 `upstreams` 拉到的上游 main 复核；分支没包含它就直接拒绝验收、不取号，退出码 `2`，提示里建议先 `git fetch origin && git merge origin/main` 再重新提交。接下来怎么做由会话自己决定；确实要验证一个不含 `main` 的提交时，用 `--no-base-ref` 跳过这项检查。
 * 任务会拿到 `CALLTABLE_JOB_ID`、`CALLTABLE_PROJECT`、`CALLTABLE_HOST`、`CALLTABLE_SHA`、`CALLTABLE_BASE_SHA`、`CALLTABLE_DIRTY`、`CALLTABLE_BASE_REF_SHA`、`CALLTABLE_SUBMITTER`，外加隔离的 `TMPDIR`/`TMP`/`TEMP` 和构建默认值（`MSBUILDDISABLENODEREUSE=1`，…）。
