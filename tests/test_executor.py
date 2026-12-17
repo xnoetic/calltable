@@ -11,16 +11,19 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from calltable import executor as executor_module
+from calltable import gitops
 from calltable.client import HubError
 from calltable.db import Store
 from calltable.executor import Aborted, Executor, LogPump
 from tests.helpers import make_config
+from tests.mirror_race import MirrorWrites, run_together
 
 
 class FakeClient:
@@ -1827,6 +1830,103 @@ class PendingDurabilityTests(unittest.TestCase):
         finally:
             store.close()
             tmp.cleanup()
+
+
+class SharedMirrorPreparationTests(unittest.TestCase):
+    """同一项目的两个任务共用执行器上的一个镜像（#31）：它们同时准备时，
+    对镜像的写必须一个一个来——不能撞 ``git init``，也不能互相收走对方的
+    临时 ref。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls.src = Path(cls._tmp.name) / "src"
+        cls.src.mkdir()
+        run_git(cls.src, "init", "-q", "-b", "main")
+        (cls.src / "base.txt").write_text("base\n", encoding="utf-8")
+        run_git(cls.src, "add", "-A")
+        run_git(cls.src, "commit", "-qm", "base")
+        # 两个任务各验一个提交：从同一个基线分出去的两个分支。
+        cls.shas, cls.bundles = {}, {}
+        for name in ("a", "b"):
+            run_git(cls.src, "checkout", "-q", "-b", name, "main")
+            (cls.src / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+            run_git(cls.src, "add", "-A")
+            run_git(cls.src, "commit", "-qm", name)
+            cls.shas[name] = run_git(cls.src, "rev-parse", "HEAD")
+            cls.bundles[name] = Path(cls._tmp.name) / f"{name}.bundle"
+            gitops.create_bundle(cls.src, cls.shas[name], None, cls.bundles[name])
+        # hub 为 git relay 推出去的临时 ref：src 仓库本身就当远端。
+        cls.relay_refs = "refs/calltable/jobs/job-relay"
+        run_git(cls.src, "update-ref", f"{cls.relay_refs}/head", cls.shas["a"])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.config = make_config(self.root)
+        self.client = FakeClient()
+        self.exec = Executor(self.config, client=self.client)
+        self.client.download = self._download
+        # 两个任务都把包取到手再一起 ingest：把撞车的窗口对齐。
+        self.gate = threading.Barrier(2, timeout=30)
+
+    def tearDown(self):
+        self.exec.stop()
+        self.tmp.cleanup()
+
+    def _download(self, path, dest, params=None):
+        self.client.downloads.append(path)
+        name = path.split("/")[3].removeprefix("job-")
+        self.gate.wait()
+        shutil.copyfile(self.bundles[name], dest)
+        return Path(dest)
+
+    def job(self, name):
+        # 没有 bundle_url：hub 那边已经有提交，任务走「镜像里没有 → 取整包
+        # → ingest」，这一步没有重试，撞车就是直接 error。
+        return {"id": f"job-{name}", "project": "demo", "host": "h1",
+                "sha": self.shas[name], "timeout": 120, "profile_data": {},
+                "cmd": ["true"]}
+
+    def finishes(self):
+        return {path.split("/")[-2]: body for path, body in self.client.posts
+                if path.endswith("/finish")}
+
+    def test_two_jobs_prepare_on_a_fresh_mirror_at_the_same_time(self):
+        mirror = self.exec._mirror_for("demo")
+        self.assertFalse(mirror.exists())
+        with MirrorWrites() as writes, contextlib.redirect_stdout(io.StringIO()):
+            jobs = run_together(*[lambda job=job: self.exec._run_job(job)
+                                  for job in (self.job("a"), self.job("b"))])
+        self.assertEqual([job.error for job in jobs], [None, None])
+        finish = self.finishes()
+        for name in ("a", "b"):
+            # 两个任务都走到了运行那一步，并且跑成功了。
+            self.assertEqual(finish[f"job-{name}"]["status"], "succeeded", finish)
+            self.assertEqual(finish[f"job-{name}"]["exit_code"], 0, finish)
+            self.assertTrue(gitops.has_commit(mirror, self.shas[name]))
+        self.assertEqual(writes.writers(str(mirror)), 2)
+        self.assertFalse(writes.overlapped(str(mirror)), writes.events)
+        self.assertFalse(writes.interleaved(str(mirror)), writes.events)
+
+    def test_git_relay_fetches_into_one_mirror_one_at_a_time(self):
+        sha = self.shas["a"]
+        mirror = self.exec._mirror_for("demo")
+        deadline = time.time() + 120
+        env = {"CALLTABLE_GIT_URL": str(self.src),
+               "CALLTABLE_GIT_REFS": self.relay_refs}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), MirrorWrites() as writes, \
+                contextlib.redirect_stdout(out):
+            jobs = run_together(
+                lambda: self.exec._fetch_git_relay("job-a", mirror, sha, deadline),
+                lambda: self.exec._fetch_git_relay("job-b", mirror, sha, deadline))
+        self.assertEqual([job.error for job in jobs], [None, None])
+        self.assertEqual([job.result for job in jobs], [True, True], out.getvalue())
+        self.assertEqual(writes.writers(str(mirror)), 2)
+        self.assertFalse(writes.overlapped(str(mirror)), writes.events)
+        self.assertFalse(writes.interleaved(str(mirror)), writes.events)
 
 
 if __name__ == "__main__":

@@ -1044,12 +1044,18 @@ class Executor:
                             f"GIT_CONFIG_KEY_{index}": "http.extraheader",
                             f"GIT_CONFIG_VALUE_{index}":
                                 f"Authorization: Basic {basic}"})
-            gitops.ensure_mirror(mirror)
-            started = time.time()
-            gitops.git(["-C", str(mirror), "fetch", "--no-tags", "--quiet", url,
-                        f"+{refs}/*:refs/calltable/relay/*"],
-                       env=env, input_data="",
-                       timeout=budget)
+            # 建镜像和往里写 ref 的 fetch 在同一把镜像锁里（见
+            # gitops.mirror_lock），和同一镜像上的 ingest 不交错。这是唯一
+            # 在锁里等网络的地方：fetch 有 budget 超时兜底，而且 relay 模式
+            # （环境变量里是这一个任务的 ref 前缀）一个进程只跑一个任务，没
+            # 有别的任务排队等它。has_commit 只读，放在锁外。
+            with gitops.mirror_lock(mirror):
+                gitops.ensure_mirror(mirror)
+                started = time.time()
+                gitops.git(["-C", str(mirror), "fetch", "--no-tags", "--quiet", url,
+                            f"+{refs}/*:refs/calltable/relay/*"],
+                           env=env, input_data="",
+                           timeout=budget)
             if not gitops.has_commit(mirror, sha):
                 print(f"[exec] {job_id}: git relay: commit {sha[:12]} not in "
                       f"{refs}; falling back to hub bundles", flush=True)

@@ -17,6 +17,7 @@ from calltable import __version__, gitops
 from calltable.hub import Hub
 from calltable.profiles import load_profiles
 from tests.helpers import make_config
+from tests.mirror_race import MirrorWrites, run_together
 
 
 def git(cwd, *args):
@@ -828,6 +829,31 @@ class HubTests(unittest.TestCase):
         self.assertTrue(gitops.keep_refs(mirror))
         self.assertGreater(gitops.prune_keep_refs(mirror, time.time() + 1), 0)
         self.assertEqual(gitops.keep_refs(mirror), [])
+
+    def test_concurrent_uploads_to_a_new_project_do_not_collide(self):
+        """同一个新项目同时来两份上传（#31）：镜像只建一次，两份都收下，
+        回执里各自只有自己的 head。"""
+        second = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", self.head,
+                     "-m", "second")
+        shas = [self.head, second]
+        paths = []
+        for index, sha in enumerate(shas):
+            path = self.hub.bundles / f"race{index}.bundle"
+            gitops.create_bundle(self.repo, sha, None, path)
+            paths.append(path)
+        mirror = self.hub.mirror_dir / "fresh.git"
+        with MirrorWrites() as writes:
+            jobs = run_together(*[
+                lambda path=path: self.hub.register_bundle(
+                    "fresh", path, path.stat().st_size) for path in paths])
+        self.assertEqual([job.error for job in jobs], [None, None])
+        for job, sha in zip(jobs, shas):
+            self.assertEqual({head["sha"] for head in job.result["heads"]}, {sha})
+        self.assertEqual(self.hub.have_commits("fresh", shas), shas)
+        self.assertEqual(writes.writers(str(mirror)), 2)
+        # mirror_for 与 ingest_bundle 是前后两段各自持锁的操作，别的线程可以插在
+        # 中间；要求的只是同一时刻不会有两条线程在写。
+        self.assertFalse(writes.overlapped(str(mirror)), writes.events)
 
 
 class BaseCheckTests(unittest.TestCase):

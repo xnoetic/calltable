@@ -12,6 +12,9 @@
 * 增量 bundle 用 ``<ref> --not <base>``，前提是 hub 镜像已有 ``base``；
   hub 侧 ``ingest_bundle`` 会把快照 ref 归并成 ``refs/calltable/keep/<sha>``，
   避免对象因为快照 ref 被删而变成不可达。
+* 同一个镜像的写操作（``git init``、往里 fetch、改写 keep ref）在进程内
+  按镜像路径串行，见 ``mirror_lock``；``has_commit`` / ``clone_shared`` /
+  打 bundle 这类只读操作不进锁。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -217,12 +221,43 @@ def bundle_prerequisites(path: Path) -> list[str]:
 
 # --------------------------------------------------------------- 镜像与检出
 
+#: 镜像写锁表：键是镜像目录（解析、规范化后的路径），值是这个镜像的锁。
+#: 条目数不超过镜像数，不回收。
+_MIRROR_LOCKS: dict[str, threading.RLock] = {}
+_MIRROR_LOCKS_GUARD = threading.Lock()
+
+
+def mirror_lock(mirror: str | Path) -> threading.RLock:
+    """这个镜像的写锁：``with mirror_lock(mirror): ...``。
+
+    同一进程里对一个镜像的写操作——``git init``、往里 fetch、改写
+    ``refs/calltable/keep/*``——必须一个一个来：
+
+    * 同一个项目的两个任务同时在全新镜像上 ``git init --bare`` 会互相
+      撞（拷模板、锁 config 时报 ``File exists``，#31）；
+    * ingest 先 fetch 进共用的 ``refs/mirror/*`` 再收束成 keep ref，并发
+      时会收走对方的临时 ref，返回的 heads 也混着对方的。
+
+    一个镜像一把锁，不同镜像（项目）互不等待；可重入（``ingest_bundle``
+    在锁里再调 ``ensure_mirror``）。只读的 ``has_commit`` /
+    ``have_commits`` / ``clone_shared`` / 打 bundle 不进锁；下载 bundle
+    这类等网络的事也别放进锁里。
+
+    只管本进程：两个进程共用一个镜像目录时，这把锁挡不住它们互相撞。
+    """
+    key = os.path.normcase(os.path.realpath(mirror))
+    with _MIRROR_LOCKS_GUARD:
+        return _MIRROR_LOCKS.setdefault(key, threading.RLock())
+
+
 def ensure_mirror(mirror: str | Path) -> Path:
     mirror = Path(mirror)
-    if (mirror / "HEAD").exists():
-        return mirror
-    mirror.mkdir(parents=True, exist_ok=True)
-    git(["init", "--bare", "-q", str(mirror)])
+    # 先拿锁再看 HEAD，不能先无锁地看：git init 里 HEAD 比 objects/ 等先
+    # 出现，无锁看到 HEAD 就当镜像建好了，会赶上还没建完的仓库。
+    with mirror_lock(mirror):
+        if not (mirror / "HEAD").exists():
+            mirror.mkdir(parents=True, exist_ok=True)
+            git(["init", "--bare", "-q", str(mirror)])
     return mirror
 
 
@@ -271,35 +306,41 @@ def keep_refs(mirror: str | Path) -> list[dict]:
 
 def prune_keep_refs(mirror: str | Path, older_than: float) -> int:
     removed = 0
-    for entry in keep_refs(mirror):
-        if entry["committed"] < older_than:
-            git(["-C", str(mirror), "update-ref", "-d", entry["ref"]], check=False)
-            removed += 1
+    with mirror_lock(mirror):
+        for entry in keep_refs(mirror):
+            if entry["committed"] < older_than:
+                git(["-C", str(mirror), "update-ref", "-d", entry["ref"]],
+                    check=False)
+                removed += 1
     return removed
 
 
 def ingest_bundle(mirror: str | Path, bundle: str | Path) -> list[dict]:
     """把 bundle fetch 进镜像；快照 ref 收束为 refs/calltable/keep/<sha>。
 
-    返回 ``[{"ref": ..., "sha": ...}]``。
+    返回 ``[{"ref": ..., "sha": ...}]``。整个过程在镜像锁里（见
+    ``mirror_lock``）：fetch 落在共用的 ``refs/mirror/*``，别的 ingest
+    同时进来会互相收走对方的临时 ref。
     """
-    mirror = ensure_mirror(mirror)
-    git(["-C", str(mirror), "fetch", "--no-tags", str(bundle),
-         "+refs/*:refs/mirror/*"])
-    heads = git(["-C", str(mirror), "for-each-ref",
-                 "--format=%(refname) %(objectname)", "refs/mirror/"]).stdout
-    kept: list[dict] = []
-    for line in heads.splitlines():
-        ref, _, sha = line.partition(" ")
-        if not sha:
-            continue
-        kept.append({"ref": ref, "sha": sha})
-        # 所有一次性 ref（快照、基线）都收束成 refs/calltable/keep/<sha>，
-        # 保证对象可达，并且 hub 之后还能为任意 sha 现打 thick bundle。
-        if ref.startswith("refs/mirror/calltable/"):
-            git(["-C", str(mirror), "update-ref", f"refs/calltable/keep/{sha}", sha])
-            git(["-C", str(mirror), "update-ref", "-d", ref], check=False)
-    return kept
+    with mirror_lock(mirror):
+        mirror = ensure_mirror(mirror)
+        git(["-C", str(mirror), "fetch", "--no-tags", str(bundle),
+             "+refs/*:refs/mirror/*"])
+        heads = git(["-C", str(mirror), "for-each-ref",
+                     "--format=%(refname) %(objectname)", "refs/mirror/"]).stdout
+        kept: list[dict] = []
+        for line in heads.splitlines():
+            ref, _, sha = line.partition(" ")
+            if not sha:
+                continue
+            kept.append({"ref": ref, "sha": sha})
+            # 所有一次性 ref（快照、基线）都收束成 refs/calltable/keep/<sha>，
+            # 保证对象可达，并且 hub 之后还能为任意 sha 现打 thick bundle。
+            if ref.startswith("refs/mirror/calltable/"):
+                git(["-C", str(mirror), "update-ref", f"refs/calltable/keep/{sha}",
+                     sha])
+                git(["-C", str(mirror), "update-ref", "-d", ref], check=False)
+        return kept
 
 
 def worktree_add(mirror: str | Path, path: str | Path, sha: str) -> Path:

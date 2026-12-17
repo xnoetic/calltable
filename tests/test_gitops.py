@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from calltable import gitops
+from tests.mirror_race import Background, MirrorWrites, run_together
 
 
 def git(cwd, *args):
@@ -256,6 +257,98 @@ class GitOpsTests(unittest.TestCase):
         self.assertEqual(git(work, "rev-parse", "HEAD"), sha)
         gitops.worktree_remove(mirror, work)
         self.assertFalse(work.exists())
+
+    # ------------------------------------------------------------ 镜像并发写（#31）
+    def _bundles(self, count=2):
+        """``count`` 个互不相干的提交（都是 HEAD 的子提交），各打一个整包：
+        ``[(sha, bundle 路径), ...]``。
+        """
+        head = git(self.repo, "rev-parse", "HEAD")
+        bundles = []
+        for index in range(count):
+            sha = git(self.repo, "commit-tree", "HEAD^{tree}", "-p", head,
+                      "-m", f"race {index}")
+            path = Path(self.tmp.name) / f"race{index}.bundle"
+            gitops.create_bundle(self.repo, sha, None, path)
+            bundles.append((sha, path))
+        return bundles
+
+    def test_concurrent_ingest_into_a_fresh_mirror(self):
+        """两条线程同时往同一个还不存在的镜像里灌 bundle，都要成功。
+
+        没有锁时 ``git init --bare`` 会撞车（本机上七成左右的轮次撞得上），
+        所以多跑几轮。
+        """
+        (sha_a, bundle_a), (sha_b, bundle_b) = self._bundles()
+        for round_no in range(4):
+            mirror = Path(self.tmp.name) / f"fresh{round_no}.git"
+            jobs = run_together(
+                lambda m=mirror: gitops.ingest_bundle(m, bundle_a),
+                lambda m=mirror: gitops.ingest_bundle(m, bundle_b))
+            self.assertEqual([job.error for job in jobs], [None, None],
+                             f"round {round_no}")
+            # 两个提交都收进了镜像，keep ref 一个不少。
+            kept = {entry["sha"] for entry in gitops.keep_refs(mirror)}
+            self.assertEqual(kept, {sha_a, sha_b}, f"round {round_no}")
+
+    def test_mirror_writes_are_serialized(self):
+        """不看 git 撞不撞车：一条线程的整次 ingest（init / fetch / 改 ref）做完，
+        另一条线程对同一个镜像的写才能开始。"""
+        (sha_a, bundle_a), (sha_b, bundle_b) = self._bundles()
+        mirror = Path(self.tmp.name) / "serial.git"
+        with MirrorWrites() as writes:
+            job_a, job_b = run_together(
+                lambda: gitops.ingest_bundle(mirror, bundle_a),
+                lambda: gitops.ingest_bundle(mirror, bundle_b))
+        self.assertIsNone(job_a.error)
+        self.assertIsNone(job_b.error)
+        self.assertEqual(writes.writers(str(mirror)), 2)
+        self.assertFalse(writes.overlapped(str(mirror)), writes.events)
+        self.assertFalse(writes.interleaved(str(mirror)), writes.events)
+        # 各自只收到自己灌进去的那个 head，不会把对方的临时 ref 也算进来。
+        self.assertEqual({entry["sha"] for entry in job_a.result}, {sha_a})
+        self.assertEqual({entry["sha"] for entry in job_b.result}, {sha_b})
+
+    def test_writers_wait_for_the_mirror_lock(self):
+        """锁被占着时 ensure_mirror / ingest_bundle / prune_keep_refs 都得等；
+        同一个目录的另一种写法拿的是同一把锁，别的镜像不受影响。"""
+        [(sha, bundle)] = self._bundles(1)
+        mirror = Path(self.tmp.name) / "locked.git"
+        other = Path(self.tmp.name) / "other.git"
+        (mirror.parent / "elsewhere").mkdir()
+        alias = mirror.parent / "elsewhere" / ".." / mirror.name
+        with gitops.mirror_lock(mirror):
+            blocked = {
+                "ensure_mirror": Background(lambda: gitops.ensure_mirror(mirror)),
+                "ensure_mirror(alias)":
+                    Background(lambda: gitops.ensure_mirror(alias)),
+                "ingest_bundle":
+                    Background(lambda: gitops.ingest_bundle(mirror, bundle)),
+                "prune_keep_refs":
+                    Background(lambda: gitops.prune_keep_refs(mirror, 0)),
+            }
+            Background(lambda: gitops.ensure_mirror(other)).wait(30)
+            time.sleep(0.15)
+            for name, job in blocked.items():
+                self.assertTrue(job.running(),
+                                f"{name} ran while the mirror was locked")
+        for name, job in blocked.items():
+            self.assertIsNone(job.wait(60).error, name)
+        self.assertTrue((other / "HEAD").exists())
+        self.assertTrue(gitops.has_commit(mirror, sha))
+
+    def test_mirror_lock_is_reentrant(self):
+        """执行器的 relay 抓取是锁里再 ensure_mirror，ingest_bundle 也是：同一条
+        线程重复拿锁不能把自己卡死。"""
+        mirror = Path(self.tmp.name) / "nested.git"
+
+        def nested():
+            with gitops.mirror_lock(mirror):
+                with gitops.mirror_lock(mirror):
+                    gitops.ensure_mirror(mirror)
+
+        self.assertIsNone(Background(nested).wait(30).error)
+        self.assertTrue((mirror / "HEAD").exists())
 
 
 if __name__ == "__main__":
