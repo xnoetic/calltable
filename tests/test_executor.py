@@ -832,24 +832,34 @@ class GitRelayFetchTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "uses the POSIX sleep command")
     def test_hung_fetch_really_falls_back_to_bundles(self):
-        # 不联网地模拟卡住的远端：fetch 换成一个长 sleep 的真实子进程，
-        # 剩余预算的一半一到就被杀掉，之后仍有时间走 hub bundle。
+        # 不联网地模拟卡住的远端：fetch 换成一个 sleep 30 的真实子进程，到
+        # fetch 的超时就被 subprocess 杀掉，之后走 hub bundle。
+        # 不靠真实耗时：fetch 超时压到 2 秒，任务预算给足（fetch 超时取上限与
+        # 剩余一半里小的那个），主机再忙也不会把后面的取包 / clone 拖到超时。
+        fetch_timeout = 2.0
         seen = []
+        cut_off = []
         real_run = subprocess.run
 
         def slow(argv, *a, **kwargs):
             if "fetch" in argv and any("refs/calltable/relay" in x for x in argv):
                 seen.append(kwargs.get("timeout"))
-                return real_run(["sleep", "30"], *a, **{**kwargs, "input": None})
+                try:
+                    return real_run(["sleep", "30"], *a, **{**kwargs, "input": None})
+                except subprocess.TimeoutExpired as exc:
+                    cut_off.append(exc.timeout)  # sleep 没睡满，是超时把它杀了
+                    raise
             return real_run(argv, *a, **kwargs)
 
-        with mock.patch.object(executor_module.gitops.subprocess, "run",
-                               side_effect=slow):
-            started = time.time()
-            finish, out = self.run_job(self.relay_env(), timeout=10)
-        self.assertLess(time.time() - started, 25)
-        self.assertLessEqual(seen[0], 5.0)
+        with mock.patch.object(executor_module, "GIT_RELAY_FETCH_TIMEOUT",
+                               fetch_timeout), \
+                mock.patch.object(executor_module.gitops.subprocess, "run",
+                                  side_effect=slow):
+            finish, out = self.run_job(self.relay_env(), timeout=600)
+        self.assertEqual(seen, [fetch_timeout])
+        self.assertEqual(cut_off, [fetch_timeout])
         self.assertEqual(finish["status"], "succeeded", finish)
+        self.assertEqual(self.client.downloads, ["/api/jobs/job-relay/bundle"])
         self.assertIn("git relay fetch failed", out)
 
     def test_git_token_is_not_in_the_job_env(self):

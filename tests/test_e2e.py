@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from tests.e2e_logs import DumpLogsOnFailure, tail
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "e2e-token"
@@ -39,15 +42,6 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def tail(path: Path, lines: int = 40) -> str:
-    """读日志尾部；日志不存在/读不了都不要把测试的失败原因盖掉。"""
-    try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"<no log at {path}: {exc}>"
-    return "\n".join(text.splitlines()[-lines:])
-
-
 def proxy_note() -> str:
     """回环地址不该走代理；失败信息里带上环境里的代理设置以免误判。"""
     try:
@@ -68,7 +62,7 @@ def job_id_from(stdout: str) -> str:
     raise AssertionError("no queued job in output: " + stdout)
 
 
-class EndToEndTests(unittest.TestCase):
+class EndToEndTests(DumpLogsOnFailure, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -200,6 +194,22 @@ class EndToEndTests(unittest.TestCase):
                            (cls.root / "exec.log").read_text(
                                encoding="utf-8", errors="replace"))
 
+    @contextlib.contextmanager
+    def _host_drained(self):
+        """排空 testhost：期间提交的任务只排队、不派发；离开时一定恢复。
+
+        执行器每 0.5 秒领一次任务，主机一忙，刚提交的任务会抢在下一次 GET 之前
+        被领走，「它还在排队」这类断言就靠运气；排空之后才是确定的。
+        """
+        host = self._api("/api/hosts/testhost/drain", method="POST",
+                         body={"drain": True})
+        self.assertTrue(host["draining"])
+        try:
+            yield
+        finally:
+            self._api("/api/hosts/testhost/drain", method="POST",
+                      body={"drain": False})
+
     # ------------------------------------------------------------ 用例
     # ------------------------------------------------------------ health/版本
     def test_health_reports_server_version_for_doctor(self):
@@ -213,29 +223,32 @@ class EndToEndTests(unittest.TestCase):
 
     # ------------------------------------------------------------ 旧客户端
     def test_legacy_client_is_recomputed_from_rules(self):
-        # 不带 client_version（等价于 0.1.0）：slot/locks/timeout 全部忽略
-        legacy = self._api("/api/jobs", method="POST", body={
-            "project": "ruled", "host": "testhost", "slot": "light",
-            "locks": [], "timeout": 3600, "cmd": ["bash", "gate.sh"],
-            "description": "legacy client rule test",
-            "sha": ""})
-        self.assertEqual(legacy["slot"], "heavy")
-        self.assertEqual(legacy["locks"], ["ruled-gate@{host}"])
-        self.assertEqual(legacy["timeout"], 4 * 3600)
-        job = self._api(f"/api/jobs/{legacy['id']}")
-        self.assertEqual(job["status"], "queued")
-        self._api(f"/api/jobs/{legacy['id']}/cancel", method="POST", body={})
+        # 排空 testhost，任务才会一直留在队列里：否则执行器抢先领走它，下面
+        # 的「排队」断言要看运气，领走后再取消也可能撞上它已经结束。
+        with self._host_drained():
+            # 不带 client_version（等价于 0.1.0）：slot/locks/timeout 全部忽略
+            legacy = self._api("/api/jobs", method="POST", body={
+                "project": "ruled", "host": "testhost", "slot": "light",
+                "locks": [], "timeout": 3600, "cmd": ["bash", "gate.sh"],
+                "description": "legacy client rule test",
+                "sha": ""})
+            self.assertEqual(legacy["slot"], "heavy")
+            self.assertEqual(legacy["locks"], ["ruled-gate@{host}"])
+            self.assertEqual(legacy["timeout"], 4 * 3600)
+            job = self._api(f"/api/jobs/{legacy['id']}")
+            self.assertEqual(job["status"], "queued")
+            self._api(f"/api/jobs/{legacy['id']}/cancel", method="POST", body={})
 
-        # 新客户端显式值优先
-        from calltable import __version__
-        modern = self._api("/api/jobs", method="POST", body={
-            "project": "ruled", "host": "testhost", "slot": "light",
-            "client_version": __version__, "cmd": ["bash", "gate.sh"],
-            "description": "modern client rule test",
-            "sha": ""})
-        self.assertEqual(modern["slot"], "light")
-        self.assertEqual(modern["locks"], ["ruled-gate@{host}"])
-        self._api(f"/api/jobs/{modern['id']}/cancel", method="POST", body={})
+            # 新客户端显式值优先
+            from calltable import __version__
+            modern = self._api("/api/jobs", method="POST", body={
+                "project": "ruled", "host": "testhost", "slot": "light",
+                "client_version": __version__, "cmd": ["bash", "gate.sh"],
+                "description": "modern client rule test",
+                "sha": ""})
+            self.assertEqual(modern["slot"], "light")
+            self.assertEqual(modern["locks"], ["ruled-gate@{host}"])
+            self._api(f"/api/jobs/{modern['id']}/cancel", method="POST", body={})
 
     # ------------------------------------------------------------ drain
     def test_drain_stops_dispatch_and_undrain_resumes(self):
@@ -436,14 +449,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(cli.returncode, 0, cli.stderr)
         job_id = job_id_from(cli.stdout)
 
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            job = self._api(f"/api/jobs/{job_id}")
-            if job["status"] == "running":
-                break
-            time.sleep(0.2)
-        else:
-            self.fail("job never started")
+        # 等进程真的打出 started 再取消：running 只说明执行器领走了任务，
+        # 之后取包 / clone 出错的话，取消的就不是一个在跑的进程了。
+        self._wait_job_printed(job_id, "started")
 
         self._api(f"/api/jobs/{job_id}/cancel", method="POST")
         deadline = time.time() + 60
@@ -666,6 +674,20 @@ class EndToEndTests(unittest.TestCase):
             headers={"Authorization": f"Bearer {TOKEN}"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read().decode("utf-8", "replace"), resp.headers
+
+    def _wait_job_printed(self, job_id, line, timeout=60):
+        """等任务的进程在日志里打出整行 ``line``；任务提前结束就当场说清原因。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = self._api(f"/api/jobs/{job_id}")
+            if job["status"] not in ("queued", "running"):
+                self.fail(f"job {job_id} ended before its process printed "
+                          f"{line!r}: status={job['status']}, "
+                          f"error={job.get('error')!r}")
+            if line in self._read_logs(job_id)[0].splitlines():
+                return
+            time.sleep(0.2)
+        self.fail(f"job {job_id} never printed {line!r} within {timeout}s")
 
 
 if __name__ == "__main__":

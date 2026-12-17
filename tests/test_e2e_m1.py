@@ -20,10 +20,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tests.e2e_logs import DumpLogsOnFailure
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "e2e-m1-token"
 RAW_SECRET = b"e2e-standard-webhooks-secret"
 WEBHOOK_SECRET = "whsec_" + base64.b64encode(RAW_SECRET).decode()
+#: 占位任务的进程跑起来后打在日志里的一整行：见到它，槽位才算被占住。
+BLOCKER_MARKER = "blocker-started"
 
 
 def free_port() -> int:
@@ -104,7 +108,7 @@ class Receiver:
         return raw
 
 
-class EndToEndM1Tests(unittest.TestCase):
+class EndToEndM1Tests(DumpLogsOnFailure, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -283,6 +287,65 @@ class EndToEndM1Tests(unittest.TestCase):
             lambda: not self._api("/api/state")["running"], timeout=30,
             message="running jobs to drain")
 
+    def _job_log(self, job_id) -> str:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/jobs/{job_id}/logs?offset=0",
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            return resp.read().decode("utf-8", "replace")
+
+    def _wait_blockers_started(self, job_ids, timeout=60):
+        """等每个占位任务的日志里出现标记行；任务提前结束就当场说清是哪一条。"""
+        deadline = time.time() + timeout
+        pending = list(job_ids)
+        while True:
+            for job_id in list(pending):
+                job = self._api(f"/api/jobs/{job_id}")
+                # 已经结束的任务不会再出现标记：当场报，别空等到超时。
+                if job["status"] not in ("queued", "running"):
+                    self.fail(
+                        f"blocker {job['description']} ({job_id}) ended before "
+                        f"it held its slot: status={job['status']}, "
+                        f"error={job.get('error')!r}\n"
+                        f"job log:\n{self._job_log(job_id)}")
+                if BLOCKER_MARKER in self._job_log(job_id).splitlines():
+                    pending.remove(job_id)
+            if not pending:
+                return
+            if time.time() >= deadline:
+                break
+            time.sleep(0.2)
+        states = {job_id: self._api(f"/api/jobs/{job_id}")["status"]
+                  for job_id in pending}
+        self.fail(f"blockers did not start within {timeout}s: {states}")
+
+    def _start_blockers(self, prefix, seconds=90, count=2):
+        """占满 testhost 的 light 槽，等占位任务的进程真的跑起来才返回。
+
+        hub 在执行器领走任务时就把它标成 running，之后还要取包、clone、写
+        启动脚本；其中任何一步出错，任务带着 error 退场、槽位马上空出来，
+        后面要「一直排队」的任务就会被领走。所以 running 不算占住：占位任务
+        先打一行标记再睡，日志里见到标记才说明进程已经在跑。调用方在
+        finally 里 ``_drain_running()`` 收掉它们。
+        """
+        command = [sys.executable.replace("\\", "/"), "-c",
+                   f"import time; print({BLOCKER_MARKER!r}, flush=True); "
+                   f"time.sleep({seconds})"]
+        job_ids: list[str] = []
+        try:
+            for index in range(count):
+                result = self._submit("--detach", description=f"{prefix}-{index}",
+                                      command=command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                job_ids.append(job_id_from(result.stdout))
+            self._wait_blockers_started(job_ids)
+        except Exception:
+            # 没占住就别留着：还在排队的那条之后会占着槽位拖累别的用例。
+            for job_id in job_ids:
+                self._cancel(job_id)
+            raise
+        return job_ids
+
     # ------------------------------------------------------------ 兼容性
     def test_legacy_payload_and_plain_get_are_unchanged(self):
         # 用一个没有 executor 的主机，任务不会跑，状态断言是确定的。
@@ -446,23 +509,20 @@ class EndToEndM1Tests(unittest.TestCase):
         # testhost 只有 2 个 light 槽：先全部占住，探针才会稳定留在队列里。
         # 否则执行器可能在取号回执和详情请求之间就把它认领掉，而 queue 段
         # 只对 queued 任务填充——Windows 执行机上偶发 KeyError 就是这个竞态。
-        for index in range(2):
-            result = self._submit(
-                "--detach", description=f"eta-blocker-{index}",
-                command=[sys.executable.replace("\\", "/"), "-c",
-                         "import time; time.sleep(8)"])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self._wait_status(job_id_from(result.stdout), ("running",),
-                              timeout=30)
-        receipt = self._submit("--detach", description="eta-probe")
-        self.assertEqual(receipt.returncode, 0, receipt.stderr)
-        job_id = job_id_from(receipt.stdout)
-        job = self._api(f"/api/jobs/{job_id}")
-        self.assertEqual(job["status"], "queued", job)
-        self.assertIsNotNone(job["queue"]["runtime_seconds"],
-                             f"queue={job['queue']}")
-        self.assertGreaterEqual(job["queue"]["runtime_samples"], 3)
-        self.assertIn("median of", receipt.stdout)
+        # 占位任务睡得久、断言完再取消：不靠它们恰好睡够几秒。
+        try:
+            self._start_blockers("eta-blocker")
+            receipt = self._submit("--detach", description="eta-probe")
+            self.assertEqual(receipt.returncode, 0, receipt.stderr)
+            job_id = job_id_from(receipt.stdout)
+            job = self._api(f"/api/jobs/{job_id}")
+            self.assertEqual(job["status"], "queued", job)
+            self.assertIsNotNone(job["queue"]["runtime_seconds"],
+                                 f"queue={job['queue']}")
+            self.assertGreaterEqual(job["queue"]["runtime_samples"], 3)
+            self.assertIn("median of", receipt.stdout)
+        finally:
+            self._drain_running()
         self._wait_status(job_id, ("succeeded", "failed", "error"), timeout=60)
 
     # ------------------------------------------------------------ 幂等
@@ -522,16 +582,8 @@ class EndToEndM1Tests(unittest.TestCase):
 
     # ------------------------------------------------------------ 排队心跳
     def test_queue_hold_expires_without_heartbeat(self):
-        blockers = []
         try:
-            for index in range(2):
-                result = self._submit(
-                    "--detach", description=f"hold-blocker-{index}",
-                    command=["bash", "-c", "sleep 90"])
-                self.assertEqual(result.returncode, 0, result.stderr)
-                blockers.append(job_id_from(result.stdout))
-            for job_id in blockers:
-                self._wait_status(job_id, ("running",), timeout=60)
+            self._start_blockers("hold-blocker")
 
             held = self._submit("--detach", "--hold-while-alive",
                                 "--hold-timeout", "2s", description="hold-me")
@@ -551,17 +603,9 @@ class EndToEndM1Tests(unittest.TestCase):
             self._drain_running()
 
     def test_ct_wait_heartbeats_a_held_ticket(self):
-        blockers = []
         waiter = None
         try:
-            for index in range(2):
-                result = self._submit(
-                    "--detach", description=f"hb-blocker-{index}",
-                    command=["bash", "-c", "sleep 90"])
-                self.assertEqual(result.returncode, 0, result.stderr)
-                blockers.append(job_id_from(result.stdout))
-            for job_id in blockers:
-                self._wait_status(job_id, ("running",), timeout=60)
+            self._start_blockers("hb-blocker")
 
             held = self._submit("--detach", "--hold-while-alive",
                                 "--hold-timeout", "6s", description="hb-hold")
