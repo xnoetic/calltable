@@ -5,6 +5,9 @@
 
 命令可重复执行：``git fetch`` 到固定的 ``refs/calltable/seed/*`` 命名空间，不会改动
 源仓库，也不会删除镜像里已有的对象。
+
+写镜像时持有 ``gitops.mirror_lock``（跨进程）：hub 或执行器正在往同一个镜像目录
+写的时候，``seed`` 等它们写完再动手，反过来也一样。
 """
 
 from __future__ import annotations
@@ -42,16 +45,19 @@ def seed(project: str, source: str | Path, mirror_root: str | Path) -> dict:
     source = Path(source).expanduser().resolve()
     if not (source / ".git").exists() and not (source / "HEAD").exists():
         raise SeedError(f"{source} is not a git repository")
-    mirror = gitops.ensure_mirror(Path(mirror_root).expanduser() / f"{project}.git")
-
-    before = _count_objects(mirror)
-    proc = gitops.git(["-C", str(mirror), "fetch", "--no-tags", str(source),
-                       *REFSPECS], check=False)
-    if proc.returncode != 0:
-        raise SeedError(
-            f"git fetch from {source} failed: {(proc.stderr or '').strip()}"
-        )
-    after = _count_objects(mirror)
+    mirror = Path(mirror_root).expanduser() / f"{project}.git"
+    # hub 或执行器可能正在写同一个镜像目录：建镜像和 fetch 在同一把镜像锁里
+    # （跨进程），前后的对象数也不会被别人的写入混进来。
+    with gitops.mirror_lock(mirror):
+        gitops.ensure_mirror(mirror)
+        before = _count_objects(mirror)
+        proc = gitops.git(["-C", str(mirror), "fetch", "--no-tags", str(source),
+                           *REFSPECS], check=False)
+        if proc.returncode != 0:
+            raise SeedError(
+                f"git fetch from {source} failed: {(proc.stderr or '').strip()}"
+            )
+        after = _count_objects(mirror)
     refs = gitops.git(["-C", str(mirror), "for-each-ref",
                        "--format=%(refname)", "refs/calltable/seed/"], check=False)
     return {

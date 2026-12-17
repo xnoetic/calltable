@@ -830,6 +830,22 @@ class HubTests(unittest.TestCase):
         self.assertGreater(gitops.prune_keep_refs(mirror, time.time() + 1), 0)
         self.assertEqual(gitops.keep_refs(mirror), [])
 
+    def test_mirror_lock_files_are_not_taken_for_mirrors(self):
+        """镜像旁边的锁文件（``<项目>.git.lock``）不是镜像：janitor 列镜像清理
+        keep ref 时不碰它，它也不会被删。"""
+        self._bundle()
+        mirror = self.hub.mirror_dir / "demo.git"
+        lock_file = Path(gitops.mirror_lock(mirror).path)
+        self.assertEqual(sorted(path.name for path in self.hub.mirror_dir.iterdir()),
+                         ["demo.git", "demo.git.lock"])
+        with mock.patch.object(gitops, "prune_keep_refs",
+                               wraps=gitops.prune_keep_refs) as prune:
+            self.hub.janitor_once()
+        self.assertEqual([Path(call.args[0]) for call in prune.call_args_list],
+                         [mirror])
+        self.assertTrue(lock_file.is_file())
+        self.assertTrue((mirror / "HEAD").exists())
+
     def test_concurrent_uploads_to_a_new_project_do_not_collide(self):
         """同一个新项目同时来两份上传（#31）：镜像只建一次，两份都收下，
         回执里各自只有自己的 head。"""

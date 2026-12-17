@@ -12,20 +12,28 @@
 * 增量 bundle 用 ``<ref> --not <base>``，前提是 hub 镜像已有 ``base``；
   hub 侧 ``ingest_bundle`` 会把快照 ref 归并成 ``refs/calltable/keep/<sha>``，
   避免对象因为快照 ref 被删而变成不可达。
-* 同一个镜像的写操作（``git init``、往里 fetch、改写 keep ref）在进程内
-  按镜像路径串行，见 ``mirror_lock``；``has_commit`` / ``clone_shared`` /
-  打 bundle 这类只读操作不进锁。
+* 同一个镜像的写操作（``git init``、往里 fetch、改写 keep ref）按镜像路径
+  串行：线程之间靠进程内的锁，进程之间靠镜像旁边的锁文件，见
+  ``mirror_lock``；``has_commit`` / ``clone_shared`` / 打 bundle 这类只读
+  操作不进锁。
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 class GitError(RuntimeError):
@@ -221,16 +229,158 @@ def bundle_prerequisites(path: Path) -> list[str]:
 
 # --------------------------------------------------------------- 镜像与检出
 
+#: 抢文件锁时两次尝试之间睡多久（秒）。
+_FILE_LOCK_POLL = 0.05
+#: 排他锁被别的进程占着时，非阻塞加锁报的错误码：POSIX 的 flock 是 EWOULDBLOCK
+#: （EAGAIN），Windows 的 msvcrt.locking 是 EACCES。
+_LOCK_BUSY = frozenset(
+    getattr(errno, name) for name in ("EACCES", "EAGAIN", "EWOULDBLOCK", "EDEADLK")
+    if hasattr(errno, name))
+
+if os.name == "nt":
+    def _lock_nb(fd: int) -> None:
+        # msvcrt.locking 锁的是当前位置起的字节：位置钉在 0，只锁第 0 个字节
+        # （空文件也行，锁区可以越过文件尾）。LK_LOCK 重试 10 秒就放弃，所以
+        # 用 LK_NBLCK，等多久由调用方轮询决定。
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    def _lock_nb(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _try_lock(fd: int) -> bool:
+    """非阻塞地加排他锁：加上了返回 True，被别的进程占着返回 False。"""
+    try:
+        _lock_nb(fd)
+    except OSError as exc:
+        if exc.errno in _LOCK_BUSY:
+            return False
+        raise
+    return True
+
+
+def _lock_file(path: str, timeout: float | None) -> int | None:
+    """打开锁文件（没有就建）并加排他锁，返回打开的文件描述符。
+
+    ``timeout`` 秒（``None`` 是不限）内没拿到就返回 None，文件不留着打开。
+    至少试一次，``timeout=0`` 就是只试一次。
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    locked = False
+    try:
+        while True:
+            locked = _try_lock(fd)
+            if locked:
+                return fd
+            wait = _FILE_LOCK_POLL
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                wait = min(wait, left)
+            time.sleep(wait)
+    finally:
+        if not locked:
+            os.close(fd)
+
+
+def _close_lock(fd: int) -> None:
+    """放掉排他锁、关文件；锁文件留在盘上。"""
+    try:
+        _unlock(fd)
+    except OSError:
+        pass  # 关文件一样会放锁
+    finally:
+        os.close(fd)
+
+
+class MirrorLock:
+    """一个镜像的写锁：进程内的线程锁，加锁文件上的 OS 排他锁。
+
+    先拿线程锁；线程从第 0 层进到第 1 层时才去拿文件锁，退回第 0 层时放掉，
+    释放顺序和获取相反。同一个线程里可以重入。线程之间靠线程锁排队，同一时刻
+    最多一条线程在抢文件锁；进程被杀时 OS 会放锁，不会留下谁也解不开的锁。
+    """
+
+    def __init__(self, path: str):
+        #: 锁文件。镜像可能还不存在（锁要保护的就是建镜像），所以放在镜像旁边。
+        self.path = path
+        self._thread_lock = threading.RLock()
+        # 下面三项只在持有 _thread_lock 时读写。
+        self._depth = 0
+        self._owner: int | None = None
+        self._fd: int | None = None
+
+    def acquire(self, timeout: float = -1) -> bool:
+        """拿锁。``timeout`` 秒内没拿到返回 False；负数是一直等，0 是只试一次。
+
+        线程锁和文件锁共用这一个时限；拿到线程锁、没拿到文件锁时，先把线程锁
+        放掉再返回 False。
+        """
+        if timeout < 0:
+            timeout, deadline = -1, None
+        else:
+            timeout = min(timeout, threading.TIMEOUT_MAX)
+            deadline = time.monotonic() + timeout
+        if not self._thread_lock.acquire(timeout=timeout):
+            return False
+        held = False
+        try:
+            if self._depth == 0:
+                left = (None if deadline is None
+                        else max(0.0, deadline - time.monotonic()))
+                fd = _lock_file(self.path, left)
+                if fd is None:
+                    return False
+                self._fd = fd
+                self._owner = threading.get_ident()
+            self._depth += 1
+            held = True
+            return True
+        finally:
+            if not held:
+                self._thread_lock.release()
+
+    def release(self) -> None:
+        """放锁；只能由拿着锁的线程调，退回第 0 层时一并放掉文件锁。"""
+        if self._owner != threading.get_ident():
+            raise RuntimeError("cannot release an un-acquired mirror lock")
+        self._depth -= 1
+        try:
+            if self._depth == 0:
+                fd, self._fd, self._owner = self._fd, None, None
+                _close_lock(fd)
+        finally:
+            self._thread_lock.release()
+
+    def __enter__(self) -> MirrorLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.release()
+
+
 #: 镜像写锁表：键是镜像目录（解析、规范化后的路径），值是这个镜像的锁。
 #: 条目数不超过镜像数，不回收。
-_MIRROR_LOCKS: dict[str, threading.RLock] = {}
+_MIRROR_LOCKS: dict[str, MirrorLock] = {}
 _MIRROR_LOCKS_GUARD = threading.Lock()
 
 
-def mirror_lock(mirror: str | Path) -> threading.RLock:
+def mirror_lock(mirror: str | Path) -> MirrorLock:
     """这个镜像的写锁：``with mirror_lock(mirror): ...``。
 
-    同一进程里对一个镜像的写操作——``git init``、往里 fetch、改写
+    对一个镜像的写操作——``git init``、往里 fetch、改写
     ``refs/calltable/keep/*``——必须一个一个来：
 
     * 同一个项目的两个任务同时在全新镜像上 ``git init --bare`` 会互相
@@ -243,11 +393,23 @@ def mirror_lock(mirror: str | Path) -> threading.RLock:
     ``have_commits`` / ``clone_shared`` / 打 bundle 不进锁；下载 bundle
     这类等网络的事也别放进锁里。
 
-    只管本进程：两个进程共用一个镜像目录时，这把锁挡不住它们互相撞。
+    线程之间、进程之间都互斥：hub、执行器和 ``ct seed`` 可能在同一台机器上
+    写同一个镜像目录（``config.example.json`` 里两边都是 ``./data/mirrors``）。
+    进程之间用镜像旁边的锁文件 ``<镜像>.lock``（比如 ``data/mirrors/
+    demo.git.lock``）：镜像还没建出来时也能锁，名字不以 ``.git`` 结尾，列镜像
+    用的 ``glob("*.git")`` 看不到它。锁文件**不要删**：删了，持锁的进程和新来的
+    进程会各锁一个文件，互斥就破了。
+
+    返回的对象除了 ``with``，还有 ``acquire(timeout=-1) -> bool`` 和
+    ``release()``：等锁时要看取消、超时的调用方，用带时限的 ``acquire`` 轮询。
     """
-    key = os.path.normcase(os.path.realpath(mirror))
+    real = os.path.realpath(mirror)
+    key = os.path.normcase(real)
     with _MIRROR_LOCKS_GUARD:
-        return _MIRROR_LOCKS.setdefault(key, threading.RLock())
+        lock = _MIRROR_LOCKS.get(key)
+        if lock is None:
+            lock = _MIRROR_LOCKS[key] = MirrorLock(real + ".lock")
+        return lock
 
 
 def ensure_mirror(mirror: str | Path) -> Path:

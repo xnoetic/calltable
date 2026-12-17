@@ -23,7 +23,8 @@ from calltable.client import HubError
 from calltable.db import Store
 from calltable.executor import Aborted, Executor, LogPump
 from tests.helpers import make_config
-from tests.mirror_race import MirrorWrites, run_together
+from tests.mirror_race import (Background, LockChild, MirrorWrites, grab,
+                               run_together)
 
 
 class FakeClient:
@@ -451,6 +452,25 @@ class ExecutorTests(unittest.TestCase):
         self.assertTrue(running.exists(), "running job dir must be kept")
         self.assertFalse(expired.exists(), "expired job dir must be removed")
         self.assertTrue(fresh.exists(), "unexpired job dir must be kept")
+
+    def test_janitor_does_not_take_mirror_lock_files_for_mirrors(self):
+        mirror = self.exec.mirror_root / "demo.git"
+        gitops.ensure_mirror(mirror)
+        lock_file = Path(gitops.mirror_lock(mirror).path)
+        self.assertEqual(sorted(path.name for path in mirror.parent.iterdir()),
+                         ["demo.git", "demo.git.lock"])
+        pruned = []
+        real = gitops.git
+
+        def git(args, *a, **kwargs):
+            if list(args[2:4]) == ["worktree", "prune"]:
+                pruned.append(Path(args[1]))
+            return real(args, *a, **kwargs)
+
+        with mock.patch.object(gitops, "git", git):
+            self.exec.janitor()
+        self.assertEqual(pruned, [mirror])
+        self.assertTrue(lock_file.is_file())
 
     # ------------------------------------------------------------ A1 / A7
     def test_once_returns_after_one_empty_claim(self):
@@ -1845,7 +1865,7 @@ class PendingDurabilityTests(unittest.TestCase):
 class SharedMirrorPreparationTests(unittest.TestCase):
     """同一项目的两个任务共用执行器上的一个镜像（#31）：它们同时准备时，
     对镜像的写必须一个一个来——不能撞 ``git init``，也不能互相收走对方的
-    临时 ref。"""
+    临时 ref。镜像被别的线程或进程占着时，等锁的任务照样要看取消和超时。"""
 
     @classmethod
     def setUpClass(cls):
@@ -1937,6 +1957,239 @@ class SharedMirrorPreparationTests(unittest.TestCase):
         self.assertEqual(writes.writers(str(mirror)), 2)
         self.assertFalse(writes.overlapped(str(mirror)), writes.events)
         self.assertFalse(writes.interleaved(str(mirror)), writes.events)
+
+    # ------------------------------------------------------------ 等锁时看取消 / 超时
+    def solo(self):
+        """只有一个任务：取包不用等另一个任务一起到。"""
+        self.gate = threading.Barrier(1)
+        return self.exec._mirror_for("demo")
+
+    def quick_polls(self):
+        """等锁的间隔压短，用例不用干等一秒一轮的检查。"""
+        return mock.patch.object(executor_module, "MIRROR_LOCK_POLL", 0.2)
+
+    def watch_waiting(self) -> threading.Event:
+        """任务走到「等镜像锁」的检查点（第一次没拿到锁）时置位。"""
+        waiting = threading.Event()
+        real = self.exec._checkpoint
+
+        def checkpoint(job_id, deadline, stage=""):
+            if stage == "waiting for the mirror":
+                waiting.set()
+            return real(job_id, deadline, stage)
+
+        patch = mock.patch.object(self.exec, "_checkpoint", checkpoint)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return waiting
+
+    def relay_env(self):
+        return {"CALLTABLE_GIT_URL": str(self.src),
+                "CALLTABLE_GIT_REFS": self.relay_refs}
+
+    def stop_after_preparation(self):
+        """准备阶段走完（取包、ingest、clone）就停：不真的拉起任务进程。"""
+        def spawn(**_kwargs):
+            raise RuntimeError("stopped after preparation")
+
+        return mock.patch.object(executor_module.proc, "spawn", spawn)
+
+    def test_default_poll_is_about_a_second(self):
+        self.assertGreater(executor_module.MIRROR_LOCK_POLL, 0)
+        self.assertLessEqual(executor_module.MIRROR_LOCK_POLL, 1.0)
+
+    def test_cancel_wakes_a_job_waiting_for_the_mirror(self):
+        mirror = self.solo()
+        waiting = self.watch_waiting()
+        started = time.monotonic()
+        with gitops.mirror_lock(mirror), self.quick_polls(), \
+                contextlib.redirect_stdout(io.StringIO()):
+            job = Background(lambda: self.exec._run_job(self.job("a")))
+            self.assertTrue(waiting.wait(30), "the job never waited for the lock")
+            self.exec._cancel_flags["job-a"] = True
+            # 锁一直在这条线程手里：任务是被取消叫醒的，不是等到了锁。
+            self.assertIsNone(job.wait(30).error)
+        self.assertLess(time.monotonic() - started, 10)
+        finish = self.finishes()["job-a"]
+        self.assertEqual(finish["status"], "cancelled", finish)
+        self.assertIn("preparation", finish["error"])
+        self.assertFalse(gitops.has_commit(mirror, self.shas["a"]))
+
+    def test_job_waiting_for_the_mirror_runs_out_of_time(self):
+        mirror = self.solo()
+        started = time.monotonic()
+        with gitops.mirror_lock(mirror), self.quick_polls(), \
+                contextlib.redirect_stdout(io.StringIO()):
+            # 预算只有 1 秒，锁一直占着：任务得自己超时收尾，不能等锁。
+            job = Background(
+                lambda: self.exec._run_job(dict(self.job("a"), timeout=1)))
+            self.assertIsNone(job.wait(30).error)
+        self.assertLess(time.monotonic() - started, 10)
+        finish = self.finishes()["job-a"]
+        self.assertEqual(finish["status"], "timeout", finish)
+        self.assertIn("preparation", finish["error"])
+        self.assertFalse(gitops.has_commit(mirror, self.shas["a"]))
+
+    def test_the_wait_for_the_mirror_stops_at_the_deadline(self):
+        # 上面那条走完整的 _run_job，超时可能落在等锁之前的检查点；这里直接
+        # 对等锁的这一步，一定是它自己在截止时间到了之后抛出来。
+        mirror = self.solo()
+
+        def wait():
+            with self.exec._mirror_locked("job-a", mirror, time.time() + 0.3):
+                return "got the lock"
+
+        with gitops.mirror_lock(mirror), self.quick_polls():
+            waiter = Background(wait).wait(30)
+        self.assertIsNone(waiter.result)
+        self.assertIsInstance(waiter.error, Aborted)
+        self.assertEqual(waiter.error.status, "timeout")
+
+    def test_job_goes_on_when_the_mirror_lock_is_released(self):
+        mirror = self.solo()
+        waiting = self.watch_waiting()
+        lock = gitops.mirror_lock(mirror)
+        with self.quick_polls(), self.stop_after_preparation(), \
+                contextlib.redirect_stdout(io.StringIO()):
+            lock.acquire()
+            try:
+                job = Background(lambda: self.exec._run_job(self.job("a")))
+                self.assertTrue(waiting.wait(30), "the job never waited for the lock")
+            finally:
+                lock.release()
+            self.assertIsNone(job.wait(60).error)
+        # 等到了锁，准备阶段一路走完，停在拉起进程那一步。
+        finish = self.finishes()["job-a"]
+        self.assertEqual(finish["status"], "error", finish)
+        self.assertIn("stopped after preparation", finish["error"])
+        self.assertTrue(gitops.has_commit(mirror, self.shas["a"]))
+
+    def test_cancel_wakes_a_job_waiting_for_another_process(self):
+        mirror = self.solo()
+        child = LockChild(self, "hold", mirror).wait_ready()
+        waiting = self.watch_waiting()
+        with self.quick_polls(), contextlib.redirect_stdout(io.StringIO()):
+            job = Background(lambda: self.exec._run_job(self.job("a")))
+            self.assertTrue(waiting.wait(30), "the job never waited for the lock")
+            self.exec._cancel_flags["job-a"] = True
+            self.assertIsNone(job.wait(30).error)
+        self.assertTrue(child.running(), "the other process let go of the lock")
+        self.assertEqual(self.finishes()["job-a"]["status"], "cancelled")
+        child.release()
+        self.assertEqual(child.finish()[0], 0)
+        # 被取消的任务没有把线程锁留在手里：别的线程拿得到锁。
+        lock = gitops.mirror_lock(mirror)
+        self.assertTrue(Background(lambda: grab(lock, 10)).wait(30).result)
+
+    def test_cancel_while_the_git_relay_waits_for_the_mirror(self):
+        # _fetch_git_relay 吞掉一切异常、回退到 hub bundle；等锁时的取消、超时和
+        # 撤回不能被它吞掉，要原样抛给 _run_job 收尾。
+        mirror = self.solo()
+        waiting = self.watch_waiting()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.relay_env()), self.quick_polls(), \
+                contextlib.redirect_stdout(out), gitops.mirror_lock(mirror):
+            deadline = time.time() + 120
+            relay = Background(lambda: self.exec._fetch_git_relay(
+                "job-a", mirror, self.shas["a"], deadline))
+            self.assertTrue(waiting.wait(30), "the relay never waited for the lock")
+            self.exec._cancel_flags["job-a"] = True
+            relay.wait(30)
+        self.assertIsNone(relay.result)
+        self.assertIsInstance(relay.error, Aborted)
+        self.assertEqual(relay.error.status, "cancelled")
+        self.assertNotIn("falling back", out.getvalue())
+        # 建镜像也在锁里：没拿到锁，镜像就还没动过。
+        self.assertFalse((mirror / "HEAD").exists())
+
+    def test_git_relay_fetch_timeout_counts_the_time_spent_waiting(self):
+        mirror = self.solo()
+        seen = []
+        real = gitops.git
+
+        def git(args, *a, **kwargs):
+            if "fetch" in args and any("refs/calltable/relay" in x for x in args):
+                seen.append(kwargs.get("timeout"))
+            return real(args, *a, **kwargs)
+
+        hold, remaining = 0.5, 6.0  # 开始等锁时，抓取的超时本来是 6 / 2 = 3 秒
+        with mock.patch.dict(os.environ, self.relay_env()), self.quick_polls(), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(gitops, "git", git):
+            deadline = time.time() + remaining
+            lock = gitops.mirror_lock(mirror)
+            lock.acquire()
+            try:
+                relay = Background(lambda: self.exec._fetch_git_relay(
+                    "job-a", mirror, self.shas["a"], deadline))
+                time.sleep(hold)
+            finally:
+                lock.release()
+            self.assertIsNone(relay.wait(60).error)
+        self.assertTrue(relay.result)
+        # 等锁至少等了 hold 秒：抓取的超时按拿到锁之后剩下的时间算，不是按等之前的。
+        self.assertEqual(len(seen), 1)
+        self.assertLessEqual(seen[0], (remaining - hold) / 2 + 0.05)
+
+    def test_git_relay_is_skipped_when_too_little_time_is_left(self):
+        mirror = self.solo()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.relay_env()), \
+                contextlib.redirect_stdout(out):
+            result = self.exec._fetch_git_relay(
+                "job-a", mirror, self.shas["a"], time.time() + 1.0)
+        self.assertFalse(result)
+        self.assertIn("git relay skipped: not enough time left", out.getvalue())
+        self.assertFalse(mirror.exists())
+
+    def test_every_ingest_holds_the_mirror_lock_and_no_download_does(self):
+        mirror = self.solo()
+        lock = gitops.mirror_lock(mirror)
+        calls = []
+
+        def locked() -> bool:
+            # 在别的线程里试一下：拿不到，说明调用的这条线程占着锁。
+            return not Background(lambda: grab(lock, 0)).wait(30).result
+
+        real_ingest = gitops.ingest_bundle
+        real_download = self._download
+
+        # 一个不在任何任务历史里的提交，当作任务 a 的基线：要为它单独取一次包。
+        orphan = run_git(self.src, "commit-tree", "main^{tree}", "-m", "orphan")
+        orphan_bundle = self.root / "orphan.bundle"
+        gitops.create_bundle(self.src, orphan, None, orphan_bundle)
+
+        def ingest(mirror_arg, bundle):
+            calls.append(("ingest", locked()))
+            return real_ingest(mirror_arg, bundle)
+
+        def download(path, dest, params=None):
+            calls.append(("download", locked()))
+            if path.endswith("job-a/bundle"):
+                # 增量包：前置提交不在镜像里，ingest 失败，任务改取整包。
+                Path(dest).write_bytes(b"not a bundle")
+                return Path(dest)
+            if "sha=" in path:
+                shutil.copyfile(orphan_bundle, dest)
+                return Path(dest)
+            return real_download(path, dest, params)
+
+        # 任务 a：增量包 → 整包 → 基线包；任务 b：没有 bundle_url，走整包。
+        job_a = dict(self.job("a"), bundle_url="/api/jobs/job-a/bundle",
+                     base_ref="origin/main", base_ref_sha=orphan)
+        with mock.patch.object(gitops, "ingest_bundle", ingest), \
+                mock.patch.object(self.client, "download", download), \
+                self.stop_after_preparation(), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.exec._run_job(job_a)
+            self.exec._run_job(self.job("b"))
+        # 两个任务都走完了准备阶段（取包、ingest、clone、基线 ref），停在拉起进程。
+        for name, body in self.finishes().items():
+            self.assertIn("stopped after preparation", body["error"], (name, body))
+        self.assertEqual([kind for kind, _held in calls],
+                         ["download", "ingest"] * 4)
+        for kind, held in calls:
+            self.assertEqual(held, kind == "ingest", calls)
 
 
 if __name__ == "__main__":

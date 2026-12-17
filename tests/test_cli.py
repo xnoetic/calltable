@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +17,7 @@ from calltable.config import (ConfigError, DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNE
                              find_config, load_config)
 from calltable.profiles import find_profile, load_profiles, resolve_host
 from tests.helpers import make_config
+from tests.mirror_race import Background, LockChild
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -463,6 +465,23 @@ class SeedTests(unittest.TestCase):
         # 可重复执行
         again = seed_module.seed("demo", self.source, self.mirror_root)
         self.assertGreaterEqual(again["objects_after"], result["objects_after"])
+
+    def test_seed_waits_while_another_process_writes_the_mirror(self):
+        """hub 或执行器正占着这个镜像（另一个进程持着镜像锁）：seed 等它们写完才
+        建镜像、取对象，不会和它们撞。"""
+        from calltable import seed as seed_module
+        mirror = self.mirror_root / "demo.git"
+        child = LockChild(self, "hold", mirror).wait_ready()
+        job = Background(
+            lambda: seed_module.seed("demo", self.source, self.mirror_root))
+        time.sleep(0.3)
+        self.assertTrue(job.running(), "seed ran while the mirror was locked")
+        self.assertFalse(mirror.exists(), "seed touched the mirror without the lock")
+        child.release()
+        self.assertIsNone(job.wait(60).error)
+        self.assertEqual(child.finish()[0], 0)
+        self.assertTrue((mirror / "HEAD").exists())
+        self.assertGreater(job.result["objects_after"], 0)
 
     def test_seed_rejects_bad_inputs(self):
         from calltable import seed as seed_module

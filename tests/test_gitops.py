@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -11,7 +12,8 @@ import unittest
 from pathlib import Path
 
 from calltable import gitops
-from tests.mirror_race import Background, MirrorWrites, run_together
+from tests.mirror_race import (Background, LockChild, MirrorWrites, grab,
+                               read_events, run_together)
 
 
 def git(cwd, *args):
@@ -349,6 +351,149 @@ class GitOpsTests(unittest.TestCase):
 
         self.assertIsNone(Background(nested).wait(30).error)
         self.assertTrue((mirror / "HEAD").exists())
+
+    def test_concurrent_ingest_from_two_processes(self):
+        """hub 和执行器是两个进程，共用一个镜像目录（#31 的另一半）：两个进程同时
+        往同一个新镜像里灌 bundle，写操作一个一个来，都要成功。
+
+        和线程那条一样不靠 git 撞不撞车：子进程在 init / fetch 开始前睡一会儿，
+        并把每次写操作的开始、结束记进同一份日志，没有跨进程的锁时两边必然重叠。
+        """
+        (sha_a, bundle_a), (sha_b, bundle_b) = self._bundles()
+        for round_no in range(2):
+            mirror = Path(self.tmp.name) / f"procs{round_no}.git"
+            events = Path(self.tmp.name) / f"procs{round_no}.events"
+            children = [LockChild(self, "ingest", mirror, bundle, events=events)
+                        for bundle in (bundle_a, bundle_b)]
+            for child in children:
+                child.wait_ready()
+            for child in children:
+                child.release()
+            for child, sha in zip(children, (sha_a, sha_b)):
+                code, out, err = child.finish()
+                self.assertEqual(code, 0, f"round {round_no}: {err}")
+                # 各自只收到自己灌进去的那个 head。
+                self.assertEqual(json.loads(out), [sha], f"round {round_no}")
+            writes = read_events(events)
+            self.assertEqual(writes.writers(str(mirror)), 2)
+            self.assertFalse(writes.overlapped(str(mirror)), writes.events)
+            self.assertFalse(writes.interleaved(str(mirror)), writes.events)
+            kept = {entry["sha"] for entry in gitops.keep_refs(mirror)}
+            self.assertEqual(kept, {sha_a, sha_b}, f"round {round_no}")
+
+
+class MirrorLockTests(unittest.TestCase):
+    """``gitops.mirror_lock`` 本身：线程之间、进程之间互斥，可重入，带时限。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        # 镜像目录还不存在：锁文件要能在镜像和它的目录都没建出来时先锁上。
+        self.mirror = self.root / "mirrors" / "demo.git"
+        self.lock = gitops.mirror_lock(self.mirror)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ------------------------------------------------------------ 锁文件
+    def test_lock_file_sits_next_to_the_mirror_and_stays(self):
+        path = Path(self.lock.path)
+        self.assertEqual(path.name, "demo.git.lock")
+        self.assertEqual(path.parent, Path(os.path.realpath(self.mirror.parent)))
+        self.assertFalse(self.mirror.exists())
+        with self.lock:
+            self.assertTrue(path.is_file())
+            gitops.ensure_mirror(self.mirror)  # 锁里再建镜像，锁文件不受影响
+        # 放锁之后锁文件还在：删了，持锁的和新来的会各锁一个文件。
+        self.assertTrue(path.is_file())
+        self.assertEqual(sorted(entry.name for entry in self.mirror.parent.iterdir()),
+                         ["demo.git", "demo.git.lock"])
+        # 列镜像用的 glob("*.git") 看不到锁文件。
+        self.assertEqual([entry.name for entry in self.mirror.parent.glob("*.git")],
+                         ["demo.git"])
+        # 再拿一次不报错，文件也不会被清掉。
+        with self.lock:
+            pass
+        self.assertTrue(path.is_file())
+
+    def test_same_mirror_gets_the_same_lock(self):
+        alias = self.mirror.parent / ".." / "mirrors" / "demo.git"
+        self.assertIs(gitops.mirror_lock(alias), self.lock)
+        self.assertIsNot(gitops.mirror_lock(self.root / "mirrors" / "other.git"),
+                         self.lock)
+
+    # ------------------------------------------------------------ 线程
+    def test_reentrant_and_released_when_the_depth_returns_to_zero(self):
+        self.assertTrue(self.lock.acquire())
+        self.assertTrue(self.lock.acquire(timeout=0))  # 自己再拿，不用等
+        self.lock.release()
+        # 还有一层：别的线程拿不到。
+        self.assertFalse(Background(lambda: grab(self.lock, 0.1)).wait(30).result)
+        self.lock.release()
+        self.assertTrue(Background(lambda: grab(self.lock, 10)).wait(30).result)
+
+    def test_only_the_holder_can_release(self):
+        with self.assertRaises(RuntimeError):
+            self.lock.release()  # 没拿过
+        self.lock.acquire()
+        other = Background(self.lock.release).wait(30)
+        self.assertIsInstance(other.error, RuntimeError)
+        self.lock.release()
+        with self.assertRaises(RuntimeError):
+            self.lock.release()  # 已经放干净了
+        self.assertTrue(grab(self.lock, 0))
+
+    def test_acquire_gives_up_after_the_timeout_and_leaves_nothing_behind(self):
+        held, stop = threading.Event(), threading.Event()
+
+        def hold():
+            with self.lock:
+                held.set()
+                stop.wait(30)
+
+        holder = Background(hold)
+        self.assertTrue(held.wait(30))
+        started = time.monotonic()
+        self.assertFalse(self.lock.acquire(timeout=0.2))
+        self.assertGreaterEqual(time.monotonic() - started, 0.15)
+        self.assertFalse(self.lock.acquire(timeout=0))
+        stop.set()
+        self.assertIsNone(holder.wait(30).error)
+        self.assertTrue(grab(self.lock, 10))
+
+    # ------------------------------------------------------------ 进程
+    def test_a_lock_held_by_another_process_blocks_this_one(self):
+        child = LockChild(self, "hold", self.mirror).wait_ready()
+        started = time.monotonic()
+        self.assertFalse(self.lock.acquire(timeout=0.3))
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.assertFalse(self.lock.acquire(timeout=0))
+        child.release()
+        self.assertTrue(self.lock.acquire(timeout=10))
+        self.lock.release()
+        code, _out, err = child.finish()
+        self.assertEqual(code, 0, err)
+        # 没拿到的那几次没有把线程锁留在这条线程手里。
+        self.assertTrue(Background(lambda: grab(self.lock, 10)).wait(30).result)
+
+    def test_a_lock_held_by_this_process_blocks_another_process(self):
+        with self.lock:
+            quick = LockChild(self, "acquire", self.mirror, "0.3")
+            self.assertEqual(quick.finish()[0], 3)  # 0.3 秒里拿不到
+            patient = LockChild(self, "acquire", self.mirror, "30").wait_ready()
+            time.sleep(0.3)
+            self.assertTrue(patient.running(), "the child got the lock too early")
+        code, _out, err = patient.finish()  # 放锁之后它拿到了
+        self.assertEqual(code, 0, err)
+
+    def test_a_killed_holder_does_not_leave_the_lock_behind(self):
+        child = LockChild(self, "hold", self.mirror).wait_ready()
+        self.assertFalse(self.lock.acquire(timeout=0))
+        child.proc.kill()
+        child.proc.wait(30)
+        # 进程没来得及放锁就没了：锁文件还在，但锁是 OS 管的，跟着进程走。
+        self.assertTrue(self.lock.acquire(timeout=10))
+        self.lock.release()
 
 
 if __name__ == "__main__":

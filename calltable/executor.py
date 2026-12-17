@@ -23,6 +23,7 @@ fsync + rename）：上报失败、任务线程被杀、执行器重启都不会
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -114,6 +115,8 @@ GIT_RELAY_FETCH_TIMEOUT = 300.0
 GIT_RELAY_MIN_TIMEOUT = 1.0
 #: hub 推送的临时 ref 前缀（``refs/calltable/jobs/<job id>``）。
 _GIT_RELAY_REFS_RE = re.compile(r"^refs/calltable/jobs/[A-Za-z0-9][A-Za-z0-9._-]*$")
+#: 等镜像写锁时，每隔这么久（秒）回头看一次取消、超时和撤回。
+MIRROR_LOCK_POLL = 1.0
 
 
 def _fsync_dir(path: Path) -> None:
@@ -851,20 +854,24 @@ class Executor:
                 bundle = run_dir / "upload.bundle"
                 self.client.download(job["bundle_url"], bundle)
                 self._checkpoint(job_id, deadline, "bundle download")
+                # 下载在锁外，只有 ingest 在镜像锁里；等锁时照样看取消和超时。
                 try:
-                    gitops.ingest_bundle(mirror, bundle)
+                    with self._mirror_locked(job_id, mirror, deadline):
+                        gitops.ingest_bundle(mirror, bundle)
                 except gitops.GitError:
                     # 增量包的前置提交不在本机镜像里（新执行器、Cloud Run 的全新
                     # 容器）：改取整包。先删掉增量包——download 见到同名文件会带
                     # Range 续传，把整包的后半段追加到增量包后面，文件头仍是增量包。
                     bundle.unlink(missing_ok=True)
                     self.client.download(job["bundle_url"] + "?full=1", bundle)
-                    gitops.ingest_bundle(mirror, bundle)
+                    with self._mirror_locked(job_id, mirror, deadline):
+                        gitops.ingest_bundle(mirror, bundle)
                 bundle.unlink(missing_ok=True)
             if not gitops.has_commit(mirror, sha):
                 bundle = run_dir / "full.bundle"
                 self.client.download(f"/api/jobs/{job_id}/bundle?full=1", bundle)
-                gitops.ingest_bundle(mirror, bundle)
+                with self._mirror_locked(job_id, mirror, deadline):
+                    gitops.ingest_bundle(mirror, bundle)
                 bundle.unlink(missing_ok=True)
             self._checkpoint(job_id, deadline, "bundle fetch")
             if not gitops.has_commit(mirror, sha):
@@ -877,7 +884,8 @@ class Executor:
                 bundle = run_dir / "base.bundle"
                 self.client.download(
                     f"/api/jobs/{job_id}/bundle?full=1&sha={base_ref_sha}", bundle)
-                gitops.ingest_bundle(mirror, bundle)
+                with self._mirror_locked(job_id, mirror, deadline):
+                    gitops.ingest_bundle(mirror, bundle)
                 bundle.unlink(missing_ok=True)
             gitops.clone_shared(mirror, work, sha)
             if os.name != "nt":
@@ -1010,6 +1018,24 @@ class Executor:
             raise RuntimeError(f"mirror path escapes mirror_root: {path}")
         return path
 
+    @contextlib.contextmanager
+    def _mirror_locked(self, job_id: str, mirror: Path, deadline: float):
+        """拿镜像写锁（``gitops.mirror_lock``）；等的时候不干等。
+
+        持锁的可能是别的任务（正在做大 ingest，或者在等一次最长 300 秒的 relay
+        fetch），也可能是同一台机器上 hub、``ct seed`` 的进程。每隔
+        :data:`MIRROR_LOCK_POLL` 秒回头看一次取消、超时和撤回：检查点会抛
+        :class:`Aborted`，这时锁还没拿到，什么都不用放。拿到之后在锁里做的是
+        本地 git 操作（relay 的 fetch 自己有超时），不再检查。
+        """
+        lock = gitops.mirror_lock(mirror)
+        while not lock.acquire(timeout=MIRROR_LOCK_POLL):
+            self._checkpoint(job_id, deadline, "waiting for the mirror")
+        try:
+            yield
+        finally:
+            lock.release()
+
     def _fetch_git_relay(self, job_id: str, mirror: Path, sha: str,
                          deadline: float) -> bool:
         """``CALLTABLE_GIT_URL`` + ``CALLTABLE_GIT_REFS``：从远端仓库取临时 ref。
@@ -1029,11 +1055,6 @@ class Executor:
                 raise RuntimeError(f"bad CALLTABLE_GIT_REFS {refs!r}")
             if url.startswith("-"):
                 raise RuntimeError("bad CALLTABLE_GIT_URL")
-            budget = min(GIT_RELAY_FETCH_TIMEOUT, (deadline - time.time()) / 2)
-            if budget < GIT_RELAY_MIN_TIMEOUT:
-                print(f"[exec] {job_id}: git relay skipped: not enough time left; "
-                      "using hub bundles", flush=True)
-                return False
             env = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
             if token:
                 basic = base64.b64encode(
@@ -1045,11 +1066,18 @@ class Executor:
                             f"GIT_CONFIG_VALUE_{index}":
                                 f"Authorization: Basic {basic}"})
             # 建镜像和往里写 ref 的 fetch 在同一把镜像锁里（见
-            # gitops.mirror_lock），和同一镜像上的 ingest 不交错。这是唯一
-            # 在锁里等网络的地方：fetch 有 budget 超时兜底，而且 relay 模式
-            # （环境变量里是这一个任务的 ref 前缀）一个进程只跑一个任务，没
-            # 有别的任务排队等它。has_commit 只读，放在锁外。
-            with gitops.mirror_lock(mirror):
+            # gitops.mirror_lock），和同一镜像上的 ingest 不交错；等锁时看取
+            # 消和超时（_mirror_locked）。这是唯一在锁里等网络的地方：fetch
+            # 有 budget 超时兜底，而且 relay 模式（环境变量里是这一个任务的
+            # ref 前缀）一个进程只跑一个任务，没有别的任务排队等它。
+            # has_commit 只读，放在锁外。
+            with self._mirror_locked(job_id, mirror, deadline):
+                # 等锁花掉的时间也要算进去：拿到锁之后再按剩下的预算定超时。
+                budget = min(GIT_RELAY_FETCH_TIMEOUT, (deadline - time.time()) / 2)
+                if budget < GIT_RELAY_MIN_TIMEOUT:
+                    print(f"[exec] {job_id}: git relay skipped: not enough time "
+                          "left; using hub bundles", flush=True)
+                    return False
                 gitops.ensure_mirror(mirror)
                 started = time.time()
                 gitops.git(["-C", str(mirror), "fetch", "--no-tags", "--quiet", url,
@@ -1063,6 +1091,10 @@ class Executor:
             print(f"[exec] {job_id}: git relay: fetched {refs} from {url} in "
                   f"{time.time() - started:.1f}s", flush=True)
             return True
+        except Aborted:
+            # 等镜像锁时被取消、超时或撤回：交给 _run_job 收尾，不能当成 fetch
+            # 失败而回退到 hub bundle 接着往下跑。
+            raise
         except Exception as exc:
             message = " ".join(str(exc).split())
             for secret in secrets:
