@@ -24,7 +24,7 @@
 
 笔记本上的 agent 要跑全量测试、门禁脚本或者很慢的端到端测试，但这些活该放到更强的机器上。`calltable` 让所有机器共用一个队列：agent 提交一条命令，拿到任务 id 和排队位置；叫到号跑完后，拿回真实的退出码，以及日志、资源采样和产物。
 
-* **hub**：唯一的权威调度器。一个 SQLite 数据库，命名锁、按主机划分的槽位、日志和产物存储，外加一页看板。
+* **hub**：唯一的权威调度器。一个 SQLite 数据库，命名锁、按主机划分的槽位、日志和产物存储，外加一页控制室看板（暗/亮双主题、主机详情弹窗、行内展开任务详情和实时动态栏）。
 * **执行器**：每台机器一个。认领任务，检出确切的那个提交，在隔离的进程树里跑命令，实时回传日志和采样。
 * **Cloud Run 主机**：可选，按需拉起的执行器。主机可以由 Google Cloud Run job 承载，队列空着时什么都不跑，也不计费。
 * **CLI**：`ct run / ls / show / logs / cancel / wait / hosts / drain / seed / doctor / setup / self-update / cloudrun`。
@@ -39,6 +39,12 @@
   </picture>
 </p>
 <p align="center"><sub>内置单页看板（暗/亮双主题跟随系统并可切换，演示数据）</sub></p>
+
+<p align="center">
+  <img src="docs/images/host-modal-dark.png" width="100%"
+       alt="从主机舱打开的主机详情弹窗：全部槽位分组、该主机上运行中的任务，以及 OS、版本、心跳、磁盘、内存、load、标签等系统遥测。">
+</p>
+<p align="center"><sub>点击主机舱弹出完整槽位、运行中任务和系统遥测；点击任务行在原地展开任务详情。</sub></p>
 
 ## 目录
 
@@ -401,7 +407,7 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 
 <p align="center">
   <img src="docs/images/job-detail-dark.png" width="100%"
-       alt="看板里的任务详情页：命令、提交、各阶段时间、CPU 和内存采样、实时日志，以及收集到的产物。">
+       alt="看板里行内展开的任务详情：实时日志、参数与命令、CPU 和内存采样，以及收集到的产物和通知。">
 </p>
 <p align="center"><sub>每个任务都会带回这些：确切的提交、各阶段时间、资源采样、日志和产物。</sub></p>
 

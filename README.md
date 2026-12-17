@@ -29,7 +29,9 @@ place in line, and receives the real exit code plus logs, resource samples and
 artifacts when the job is called.
 
 * **hub**: a single authoritative scheduler. One SQLite database, named locks,
-  per-host slots, log and artifact storage, a one-page dashboard.
+  per-host slots, log and artifact storage, and a single-page control-room
+  dashboard with dark/light themes, host detail dialogs, inline-expanding job
+  rows and a live event rail.
 * **executor**: one per machine. Claims jobs, checks out the exact commit, runs
   the command in an isolated process tree, streams logs and samples.
 * **Cloud Run hosts**: optional on-demand executors. A host can be backed by
@@ -47,6 +49,12 @@ Only the Python 3.12+ standard library, SQLite and the `git` CLI are required.
   </picture>
 </p>
 <p align="center"><sub>The built-in single-page dashboard (dark & light, system-following with manual toggle), shown with demo data. Its interface text is Chinese.</sub></p>
+
+<p align="center">
+  <img src="docs/images/host-modal-dark.png" width="100%"
+       alt="A host detail dialog opened from a host bay: all slot groups, the jobs running on that host, and system telemetry such as OS, version, heartbeat, disk, memory, load and tags.">
+</p>
+<p align="center"><sub>Clicking a host bay opens its full slot matrix, running jobs and system telemetry; clicking a job row expands the job's details in place.</sub></p>
 
 ## Contents
 
@@ -660,7 +668,7 @@ in `spec/calltable-protocol.md`.
 
 <p align="center">
   <img src="docs/images/job-detail-dark.png" width="100%"
-       alt="A job detail page in the dashboard: command, commit, timings, CPU and memory samples, the streamed log and the collected artifacts.">
+       alt="A job row expanded inline in the dashboard: the streamed log, parameters and command, CPU and memory samples, and the collected artifacts and notifications.">
 </p>
 <p align="center"><sub>What comes back for every job: the exact commit, timings, resource samples, the log and the artifacts.</sub></p>
 
