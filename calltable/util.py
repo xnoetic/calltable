@@ -155,6 +155,29 @@ def artifact_pattern_problem(pattern: str) -> str | None:
     return None
 
 
+#: 按需主机（例如 Cloud Run）的状态值；hub（cloudrun / hosts_view）、CLI
+#: （ct hosts / ct doctor）共用这一组定义。
+ON_DEMAND_STATUS_READY = "ready"
+ON_DEMAND_STATUS_OVER_BUDGET = "over_budget"
+ON_DEMAND_STATUS_COOLING_DOWN = "cooling_down"
+ON_DEMAND_STATUS_DISABLED = "disabled"
+ON_DEMAND_STATUS_LABELS = {
+    ON_DEMAND_STATUS_READY: "online",
+    ON_DEMAND_STATUS_OVER_BUDGET: "over-budget",
+    ON_DEMAND_STATUS_COOLING_DOWN: "cooling",
+    ON_DEMAND_STATUS_DISABLED: "disabled",
+}
+
+
+def host_status_label(host: dict) -> str:
+    """主机在 CLI 文本输出里的状态词（``ct hosts`` 与 ``ct doctor`` 共用）。"""
+    fallback = "online" if host.get("online") else "offline"
+    if host.get("on_demand"):
+        return ON_DEMAND_STATUS_LABELS.get(str(host.get("status") or ""),
+                                           fallback)
+    return fallback
+
+
 # ---------------------------------------------------------------- 小工具
 
 def json_dumps(value) -> str:

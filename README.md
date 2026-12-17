@@ -380,7 +380,10 @@ Tailscale.
   are launched: jobs stay queued (`on_budget_exceeded: "queue"`) or fail
   (`"fail"`). Running executions are not interrupted. `ct cloudrun status`
   (or `GET /api/cloudrun`) shows the month-to-date estimate. Keep a real GCP
-  budget alert as well; this cap is an estimate, not the bill.
+  budget alert as well; this cap is an estimate, not the bill. The dashboard,
+  `ct hosts`, and `ct doctor` show a Cloud Run host separately as online,
+  budget exhausted (`over_budget`), cooling down (`cooling_down`), or disabled
+  instead of offline.
 * **Identity.** The hub calls Cloud Run with whatever `gcloud` is logged in as
   on the hub machine (ADC/user login or a service account such as
   `calltable-hub@…` with `roles/run.developer` and `iam.serviceAccountUser` on

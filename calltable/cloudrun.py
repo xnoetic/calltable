@@ -48,7 +48,9 @@ from pathlib import Path
 from . import gitops
 from .db import (ALREADY_ATTACHED, PENDING_WORKER_PREFIX, QUEUED, REQUEUED,
                  RUNNING, TERMINAL)
-from .util import now, parse_duration
+from .util import (ON_DEMAND_STATUS_COOLING_DOWN, ON_DEMAND_STATUS_DISABLED,
+                   ON_DEMAND_STATUS_OVER_BUDGET, ON_DEMAND_STATUS_READY, now,
+                   parse_duration)
 
 PROVIDER = "cloudrun"
 
@@ -687,18 +689,70 @@ class Provisioner:
     def hosts(self) -> list[str]:
         return list(self.settings)
 
-    def available(self, host: str) -> bool:
-        """这台按需主机现在能不能接任务：已启用、不在冷却、没到花费上限。
+    def _status_for(self, settings: CloudRunSettings | None, *,
+                    cooling: bool, spend: float) -> str:
+        if settings is None or not settings.enabled:
+            return ON_DEMAND_STATUS_DISABLED
+        if cooling:
+            return ON_DEMAND_STATUS_COOLING_DOWN
+        if spend >= settings.monthly_budget_usd:
+            return ON_DEMAND_STATUS_OVER_BUDGET
+        return ON_DEMAND_STATUS_READY
 
-        它没有常驻执行器，``last_seen`` 只在预留任务时刷新；看板和 ``ct hosts``
-        的「在线」用这个结果，调度仍按 ``last_seen``。
+    def host_state(self, host: str, at: float | None = None) -> dict:
+        """按需主机在 ``at`` 时刻的状态与预算/冷却摘要（一次计算，保持字段一致）。"""
+        current = now() if at is None else at
+        settings = self.settings.get(host)
+        if settings is None:
+            return {
+                "status": ON_DEMAND_STATUS_DISABLED,
+                "month_spend_usd": 0.0,
+                "monthly_budget_usd": 0.0,
+                "on_budget_exceeded": "queue",
+                "cooling_down": False,
+                "cooldown_until": None,
+                "cooldown_reason": "",
+            }
+        spend = self.month_spend(host, current)
+        until, reason = self._cooldowns.get(host, (0.0, ""))
+        cooling = until > current
+        status = self._status_for(settings, cooling=cooling, spend=spend)
+        return {
+            "status": status,
+            "month_spend_usd": spend,
+            "monthly_budget_usd": settings.monthly_budget_usd,
+            "on_budget_exceeded": settings.on_budget_exceeded,
+            "cooling_down": cooling,
+            "cooldown_until": until if cooling else None,
+            "cooldown_reason": reason if cooling else "",
+        }
+
+    def status(self, host: str, at: float | None = None) -> str:
+        """按需主机现在处于什么状态。
+
+        ``ready``：可以接任务；``over_budget``：本月估算花费到了上限，
+        下月 1 日（UTC）恢复；``cooling_down``：拉起失败后的冷却期；
+        ``disabled``：配置里关掉了。看板、``ct hosts`` 与 ``ct doctor`` 用这个结果，
+        不再把按需主机简单显示成离线。
         """
         settings = self.settings.get(host)
         if settings is None or not settings.enabled:
-            return False
-        if self._cooling_down(host):
-            return False
-        return self.month_spend(host) < settings.monthly_budget_usd
+            return ON_DEMAND_STATUS_DISABLED
+        current = now() if at is None else at
+        until, _reason = self._cooldowns.get(host, (0.0, ""))
+        if until > current:
+            return ON_DEMAND_STATUS_COOLING_DOWN
+        if self.month_spend(host, current) >= settings.monthly_budget_usd:
+            return ON_DEMAND_STATUS_OVER_BUDGET
+        return ON_DEMAND_STATUS_READY
+
+    def available(self, host: str) -> bool:
+        """这台按需主机现在能不能接任务。
+
+        它没有常驻执行器，``last_seen`` 只在预留任务时刷新；看板和 ``ct hosts``
+        的「可用」用这个结果，调度仍按 ``last_seen``。
+        """
+        return self.status(host) == ON_DEMAND_STATUS_READY
 
     # ---- 花费
     def month_spend(self, host: str, at: float | None = None) -> float:
@@ -722,13 +776,13 @@ class Provisioner:
         for host, settings in self.settings.items():
             active = [row for row in self.store.cloud_executions(active_only=True)
                       if row["host"] == host]
-            spend = self.month_spend(host, at)
-            until, reason = self._cooldowns.get(host, (0.0, ""))
-            cooling = until > at
+            state = self.host_state(host, at=at)
+            spend = state["month_spend_usd"]
             result[host] = {
                 "project": settings.project,
                 "region": settings.region,
                 "enabled": settings.enabled,
+                "status": state["status"],
                 "month_start": month_start(at),
                 "month_spend_usd": spend,
                 "monthly_budget_usd": settings.monthly_budget_usd,
@@ -737,9 +791,9 @@ class Provisioner:
                 "active_executions": len(active),
                 "executions": active,
                 "launch_cooldown": settings.launch_cooldown,
-                "cooling_down": cooling,
-                "cooldown_until": until if cooling else None,
-                "cooldown_reason": reason if cooling else "",
+                "cooling_down": state["cooling_down"],
+                "cooldown_until": state["cooldown_until"],
+                "cooldown_reason": state["cooldown_reason"],
             }
         return result
 

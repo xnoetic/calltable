@@ -105,7 +105,7 @@ class DashboardPageTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node 不在 PATH 上")
     def test_script_parses(self):
         proc = subprocess.run([shutil.which("node"), "--check", str(ASSETS / "dashboard.js")],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
@@ -219,7 +219,8 @@ class DashboardDetailBehaviourTests(unittest.TestCase):
                 _DETAIL_HARNESS.replace("/*__BLOCKS__*/", "\n".join(blocks)),
                 encoding="utf-8")
             proc = subprocess.run([shutil.which("node"), str(script)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
         if proc.returncode != 0:
             raise AssertionError(proc.stderr)
         cls.out = json.loads(proc.stdout)
@@ -248,6 +249,170 @@ class DashboardDetailBehaviourTests(unittest.TestCase):
         self.assertFalse(self.out["badHashThrew"])
         self.assertIsNone(self.out["badHashOpened"])
         self.assertEqual(self.out["goodHashOpened"], "job-d")
+
+
+_HOST_STATUS_HARNESS = r"""
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function fmtAgo(ts) { return ts ? '1m 前' : '从未'; }
+function fmtDur(s) { return Math.round(s) + 's'; }
+function countToday() { return 0; }
+function setText(el, v) { if (el) el.textContent = String(v); }
+function makeEl() {
+  return {
+    textContent: '', innerHTML: '', hidden: false,
+    dataset: {},
+    parentElement: { dataset: {} },
+    classList: {
+      classes: new Set(),
+      toggle: function (name, on) { if (on) this.classes.add(name); else this.classes.delete(name); },
+    },
+  };
+}
+const nodes = {
+  'kpi-running': makeEl(),
+  'kpi-queued': makeEl(),
+  'kpi-hosts': makeEl(),
+  'kpi-today': makeEl(),
+  'alertbar': makeEl(),
+};
+function $(id) { return nodes[id] || null; }
+/*__BLOCKS__*/
+const now = Date.now() / 1000;
+const hReady = { name: 'cloudrun', on_demand: true, online: true, status: 'ready',
+  slots: { light: 4 }, used: {}, running: [], locks: [],
+  cloudrun: { month_spend_usd: 15.2, monthly_budget_usd: 120, on_budget_exceeded: 'queue' } };
+const hBudget = { name: 'cloudrun', on_demand: true, online: false, status: 'over_budget',
+  slots: { light: 4 }, used: {}, running: [], locks: [], system: { disk_free_gb: 2.1 },
+  cloudrun: { month_spend_usd: 120.26, monthly_budget_usd: 120, on_budget_exceeded: 'queue' } };
+const hBudgetFail = { name: 'cloudrun', on_demand: true, online: false, status: 'over_budget',
+  slots: { light: 4 }, used: {}, running: [{ id: 'job-1' }], locks: [],
+  cloudrun: { month_spend_usd: 120.26, monthly_budget_usd: 120, on_budget_exceeded: 'fail' } };
+const hCool = { name: 'cloudrun', on_demand: true, online: false, status: 'cooling_down',
+  slots: { light: 4 }, used: {}, running: [], locks: [],
+  cloudrun: { month_spend_usd: 5, monthly_budget_usd: 120, cooldown_until: now + 120, cooldown_reason: 'quota' } };
+const hDisabled = { name: 'cloudrun', on_demand: true, online: false, status: 'disabled',
+  slots: { light: 4 }, used: {}, running: [], locks: [] };
+const hLegacy = { name: 'cloudrun', on_demand: true, online: true,
+  slots: { light: 4 }, used: {}, running: [], locks: [] };
+const hStaticOn = { name: 'devpc', online: true, slots: { light: 4 }, used: {}, running: [], locks: [] };
+const hStaticOff = { name: 'aliyun', online: false, slots: { light: 2 }, used: {}, running: [], locks: [] };
+
+const out = {
+  classes: {
+    ready: hostStateClass(hReady),
+    over_budget: hostStateClass(hBudget),
+    over_budget_running: hostStateClass(hBudgetFail),
+    cooling_down: hostStateClass(hCool),
+    disabled: hostStateClass(hDisabled),
+    legacy: hostStateClass(hLegacy),
+    static_off: hostStateClass(hStaticOff),
+  },
+  tags: {
+    ready_card: hostTagsHtml(hReady, 'burst', false),
+    budget_card: hostTagsHtml(hBudget, 'burst', false),
+    budget_modal: hostTagsHtml(hBudget, 'burst', true),
+    cool_card: hostTagsHtml(hCool, 'burst', false),
+    disabled_card: hostTagsHtml(hDisabled, 'burst', false),
+  },
+  summaries: {
+    budget: hostSummaryLine(hBudget),
+    legacy: hostSummaryLine(hLegacy),
+  },
+  telemetry: {
+    budget: hostTelemetryHtml(hBudget, 'burst'),
+  },
+  notices: {
+    budget_queue: onDemandNoticeText(hBudget),
+    budget_fail: onDemandNoticeText(hBudgetFail),
+    cool: onDemandNoticeText(hCool),
+    disabled: onDemandNoticeText(hDisabled),
+  },
+};
+
+patchKpis({ hosts: [hStaticOn, hBudget], running: [], queued: [], jobs: [] });
+out.kpiToneOverBudgetOnly = nodes['kpi-hosts'].parentElement.dataset.tone;
+out.kpiTextOverBudgetOnly = nodes['kpi-hosts'].textContent;
+
+patchKpis({ hosts: [hStaticOn, hStaticOff, hBudget], running: [], queued: [], jobs: [] });
+out.kpiToneWithStaticOff = nodes['kpi-hosts'].parentElement.dataset.tone;
+
+patchAlerts({ hosts: [hStaticOn, hBudget] }, '');
+out.alertOverBudget = {
+  hidden: nodes.alertbar.hidden,
+  isWarn: nodes.alertbar.classList.classes.has('is-warn'),
+  html: nodes.alertbar.innerHTML,
+};
+
+patchAlerts({ hosts: [hStaticOn, hDisabled] }, '');
+out.alertDisabledOnly = { hidden: nodes.alertbar.hidden, html: nodes.alertbar.innerHTML };
+
+console.log(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node 不在 PATH 上")
+class DashboardHostStatusBehaviourTests(unittest.TestCase):
+    """用 node 直接跑看板的按需主机状态逻辑，防止回归成红色「离线」。"""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        blocks = [_js_block(source, "const ON_DEMAND_STATUS = {") + ";"]
+        blocks += [_js_block(source, f"function {name}(") for name in (
+            "fmtUsd", "onDemandStatus", "hostStatusInfo", "onDemandNoticeText",
+            "hostStateClass", "hostSummaryLine", "hostTelemetryHtml",
+            "hostTagsHtml", "patchKpis", "patchAlerts")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "host_status_harness.js"
+            script.write_text(
+                _HOST_STATUS_HARNESS.replace("/*__BLOCKS__*/", "\n".join(blocks)),
+                encoding="utf-8")
+            proc = subprocess.run([shutil.which("node"), str(script)],
+                                  capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        cls.out = json.loads(proc.stdout)
+
+    def test_host_state_classes_distinguish_on_demand_from_offline(self):
+        self.assertEqual(self.out["classes"], {
+            "ready": "state-idle",
+            "over_budget": "state-paused",
+            "over_budget_running": "state-warn",
+            "cooling_down": "state-paused",
+            "disabled": "state-disabled",
+            "legacy": "state-idle",
+            "static_off": "state-offline",
+        })
+
+    def test_tags_summary_and_notices_reflect_status_and_policy(self):
+        self.assertIn("预算已用完", self.out["tags"]["budget_card"])
+        self.assertNotIn("离线", self.out["tags"]["budget_card"])
+        self.assertIn("按需", self.out["tags"]["budget_modal"])
+        self.assertIn("冷却中", self.out["tags"]["cool_card"])
+        self.assertIn("已停用", self.out["tags"]["disabled_card"])
+        self.assertIn("$120.26/$120.00", self.out["summaries"]["budget"])
+        self.assertEqual(self.out["summaries"]["legacy"], "按需 Cloud Run")
+        self.assertNotIn("2.1G", self.out["telemetry"]["budget"])
+        self.assertIn("按需 Cloud Run", self.out["telemetry"]["budget"])
+        self.assertIn("新任务继续排队", self.out["notices"]["budget_queue"])
+        self.assertIn("直接失败", self.out["notices"]["budget_fail"])
+        self.assertIn("quota", self.out["notices"]["cool"])
+        self.assertIn("已停用", self.out["notices"]["disabled"])
+
+    def test_kpis_and_alerts_do_not_treat_over_budget_as_severe_outage(self):
+        self.assertEqual(self.out["kpiTextOverBudgetOnly"], "1/2")
+        self.assertEqual(self.out["kpiToneOverBudgetOnly"], "warn")
+        self.assertEqual(self.out["kpiToneWithStaticOff"], "bad")
+        self.assertFalse(self.out["alertOverBudget"]["hidden"])
+        self.assertTrue(self.out["alertOverBudget"]["isWarn"])
+        self.assertIn("注意", self.out["alertOverBudget"]["html"])
+        self.assertIn("预算已用完", self.out["alertOverBudget"]["html"])
+        self.assertNotIn("离线", self.out["alertOverBudget"]["html"])
+        self.assertTrue(self.out["alertDisabledOnly"]["hidden"])
 
 
 class DashboardRouteTests(unittest.TestCase):

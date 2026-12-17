@@ -30,7 +30,7 @@ from pathlib import Path
 from . import __version__
 from .client import HubClient, HubError
 from .config import DEFAULT_OWNER_TAILNET
-from .util import version_tuple
+from .util import host_status_label, version_tuple
 
 MIN_PYTHON = (3, 12)
 MIN_GIT = (2, 20)
@@ -256,8 +256,8 @@ def host_lines(state: dict) -> list[str]:
     lines: list[str] = []
     for host in state.get("hosts") or []:
         system = host.get("system") or {}
-        bits = ["online" if host.get("online") else "offline"]
-        if system:
+        bits = [host_status_label(host)]
+        if system and (not host.get("on_demand") or host.get("running")):
             if system.get("disk_free_gb") is not None:
                 bits.append(f"disk_free={system['disk_free_gb']}G")
             if system.get("disk_runs_gb") is not None:

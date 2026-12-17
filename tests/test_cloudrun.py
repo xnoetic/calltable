@@ -284,26 +284,36 @@ class HostViewTests(Base):
         view = self.view()
         self.assertTrue(view["cloudrun"]["online"])
         self.assertTrue(view["cloudrun"]["on_demand"])
+        self.assertEqual(view["cloudrun"]["status"], "ready")
+        self.assertEqual(view["cloudrun"]["cloudrun"]["on_budget_exceeded"], "queue")
+        self.assertEqual(self.provisioner.summary()["cloudrun"]["status"], "ready")
         self.assertFalse(view["h1"]["online"])
         self.assertNotIn("on_demand", view["h1"])
         # 调度依据不变：没预留过任务的 cloudrun 主机 last_seen 仍为 0。
         raw = {host["name"]: host for host in self.store.hosts()}
         self.assertFalse(raw["cloudrun"]["online"])
 
-    def test_cooling_down_host_is_offline(self):
+    def test_cooling_down_host_has_cooling_status(self):
         settings = self.provisioner.settings["cloudrun"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.provisioner._start_cooldown("cloudrun", settings, "launch failed")
-        self.assertFalse(self.view()["cloudrun"]["online"])
+        host = self.view()["cloudrun"]
+        self.assertFalse(host["online"])
+        self.assertEqual(host["status"], "cooling_down")
+        self.assertEqual(host["cloudrun"]["cooldown_reason"], "launch failed")
+        self.assertIsNotNone(host["cloudrun"]["cooldown_until"])
+        self.assertEqual(self.provisioner.summary()["cloudrun"]["status"], "cooling_down")
 
 
 class DisabledHostViewTests(Base):
     hosts_overrides = {"enabled": False}
 
-    def test_disabled_host_is_offline(self):
+    def test_disabled_host_has_disabled_status(self):
         self.assertFalse(self.provisioner.available("cloudrun"))
-        self.assertFalse({host["name"]: host for host in self.hub.hosts_view()}
-                         ["cloudrun"]["online"])
+        host = {host["name"]: host for host in self.hub.hosts_view()}["cloudrun"]
+        self.assertFalse(host["online"])
+        self.assertEqual(host["status"], "disabled")
+        self.assertEqual(self.provisioner.summary()["cloudrun"]["status"], "disabled")
 
 
 class AttachTests(Base):
@@ -964,13 +974,18 @@ class UnknownProviderTests(unittest.TestCase):
 class BudgetTests(Base):
     hosts_overrides = {"monthly_budget_usd": 1.0}
 
-    def test_over_budget_host_is_shown_offline(self):
+    def test_over_budget_host_has_its_own_status(self):
         self.store.cloud_record_launch("old", "cloudrun", cloud_job="j", vcpu=8,
                                        memory_gib=32, launched=now() - 7200)
         self.store.cloud_update("old", ended=now() - 1)
         self.assertFalse(self.provisioner.available("cloudrun"))
         view = {host["name"]: host for host in self.hub.hosts_view()}
         self.assertFalse(view["cloudrun"]["online"])
+        self.assertEqual(view["cloudrun"]["status"], "over_budget")
+        self.assertEqual(self.provisioner.status("cloudrun"), "over_budget")
+        self.assertEqual(self.provisioner.summary()["cloudrun"]["status"], "over_budget")
+        self.assertGreaterEqual(view["cloudrun"]["cloudrun"]["month_spend_usd"], 1.0)
+        self.assertEqual(view["cloudrun"]["cloudrun"]["monthly_budget_usd"], 1.0)
 
     def test_month_spend_counts_running_and_finished_executions(self):
         current = now()

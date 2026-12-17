@@ -458,6 +458,11 @@ code, pre, .mono { font-family: var(--mono); }
   background: var(--warn-bg);
   color: var(--warn);
 }
+.banner-alert.is-muted {
+  border-color: var(--muted-bd);
+  background: var(--muted-bg);
+  color: var(--muted-st);
+}
 .alert-item {
   display: inline-flex;
   align-items: center;
@@ -562,6 +567,8 @@ code, pre, .mono { font-family: var(--mono); }
 .host-bay.state-idle { border-style: dashed; border-color: var(--line-dash); }
 .host-bay.state-run { border-color: var(--run-bd); }
 .host-bay.state-warn { border-color: var(--warn-bd); }
+.host-bay.state-paused { border-style: dashed; border-color: var(--warn-bd); opacity: 0.94; }
+.host-bay.state-disabled { border-style: dashed; border-color: var(--line-dash); opacity: 0.84; }
 .host-bay.state-bad { border-color: var(--bad-bd); }
 .host-bay.state-offline { border-style: dashed; border-color: var(--bad-bd); opacity: 0.84; }
 .host-bay.flash { border-color: var(--accent); }
@@ -586,7 +593,9 @@ code, pre, .mono { font-family: var(--mono); }
   flex: 0 0 auto;
 }
 .host-bay.state-run .host-led { background: var(--run); animation: ledPulse 2.4s ease-in-out infinite; }
-.host-bay.state-warn .host-led { background: var(--warn); }
+.host-bay.state-warn .host-led,
+.host-bay.state-paused .host-led { background: var(--warn); animation: none; }
+.host-bay.state-disabled .host-led { background: var(--muted-st); animation: none; }
 .host-bay.state-bad .host-led,
 .host-bay.state-offline .host-led { background: var(--bad); animation: none; }
 
@@ -698,6 +707,7 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .host-idle-line {
   flex: 1 1 auto;
+  min-width: 0;
   height: 27px;
   display: flex;
   align-items: center;
@@ -707,6 +717,22 @@ code, pre, .mono { font-family: var(--mono); }
   color: var(--ink-3);
   font-family: var(--mono);
   font-size: 11px;
+}
+.host-idle-line-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.host-idle-line.is-warn {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.host-idle-line.is-muted {
+  border-color: var(--muted-bd);
+  background: var(--muted-bg);
+  color: var(--muted-st);
 }
 .host-run-id {
   font-family: var(--mono);
@@ -859,6 +885,7 @@ dialog.modal::backdrop {
 }
 .modal-led-run { background: var(--run) !important; }
 .modal-led-warn { background: var(--warn) !important; }
+.modal-led-muted { background: var(--muted-st) !important; }
 .modal-led-bad { background: var(--bad) !important; }
 .modal-led-ok { background: var(--ok) !important; }
 .kv { min-width: 0; }
@@ -1494,7 +1521,9 @@ pre.log:empty::before { content: "暂无输出"; color: var(--term-dim); }
 @media (hover: hover) and (pointer: fine) {
   .host-bay:hover { border-color: var(--line-2); }
   .host-bay.state-run:hover { border-color: var(--run); }
-  .host-bay.state-warn:hover { border-color: var(--warn); }
+  .host-bay.state-warn:hover,
+  .host-bay.state-paused:hover { border-color: var(--warn); }
+  .host-bay.state-disabled:hover { border-color: var(--line-2); }
   .host-bay.state-bad:hover { border-color: var(--bad); }
 }
 

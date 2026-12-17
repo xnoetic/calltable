@@ -32,9 +32,9 @@ from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
                  FINISH_UNKNOWN, QUEUED, TERMINAL, IdempotencyConflict, Store)
 from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
-from .util import (MAX_ARTIFACT_PATTERNS, artifact_pattern_problem, iso,
-                   json_dumps, now, parse_duration, valid_project_name,
-                   version_tuple)
+from .util import (MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
+                   artifact_pattern_problem, iso, json_dumps, now,
+                   parse_duration, valid_project_name, version_tuple)
 from .webhooks import (WebhookDispatcher, deliveries_for_display,
                        validate_url)
 
@@ -677,14 +677,25 @@ class Hub:
     # ------------------------------------------------------------ 心跳对账
     def hosts_view(self) -> list[dict]:
         """对外展示的主机列表：按需主机（Cloud Run）没有常驻心跳，
-        「在线」改为它现在能不能接任务。"""
+        ``online`` 与 ``status`` 反映它现在能不能接任务及不可用原因。"""
         hosts = self.store.hosts()
         if self.cloudrun is None:
             return hosts
+        at = now()
         for host in hosts:
             if host["name"] in self.cloudrun.settings:
+                info = self.cloudrun.host_state(host["name"], at=at)
+                status = info["status"]
                 host["on_demand"] = True
-                host["online"] = self.cloudrun.available(host["name"])
+                host["status"] = status
+                host["online"] = status == ON_DEMAND_STATUS_READY
+                host["cloudrun"] = {
+                    "month_spend_usd": info["month_spend_usd"],
+                    "monthly_budget_usd": info["monthly_budget_usd"],
+                    "on_budget_exceeded": info["on_budget_exceeded"],
+                    "cooldown_until": info["cooldown_until"],
+                    "cooldown_reason": info["cooldown_reason"],
+                }
         return hosts
 
     def heartbeat(self, host: str, worker: str, running: list[str],

@@ -640,6 +640,63 @@ class HostsOutputTests(unittest.TestCase):
         self.assertIn("offline", output)
         self.assertIn("fullgate@runner-a", output)
 
+    def test_hosts_and_doctor_show_dedicated_on_demand_statuses(self):
+        import argparse
+        import contextlib
+        import io
+        from calltable import cli as cli_module, doctor as doctor_module
+
+        state = {
+            "groups": {"burst": ["cr-ready", "cr-budget", "cr-cool", "cr-off", "cr-legacy"]},
+            "hosts": [
+                {"name": "cr-ready", "online": True, "on_demand": True, "status": "ready",
+                 "slots": {"light": 2}, "used": {}, "locks": [], "running": [],
+                 "cloudrun": {"month_spend_usd": 12.5, "monthly_budget_usd": 120.0,
+                              "on_budget_exceeded": "queue"}},
+                {"name": "cr-budget", "online": False, "on_demand": True, "status": "over_budget",
+                 "slots": {"light": 2}, "used": {}, "locks": [], "running": [],
+                 "system": {"disk_free_gb": 2.1},
+                 "cloudrun": {"month_spend_usd": 120.26, "monthly_budget_usd": 120.0,
+                              "on_budget_exceeded": "queue"}},
+                {"name": "cr-cool", "online": False, "on_demand": True, "status": "cooling_down",
+                 "slots": {"light": 2}, "used": {}, "locks": [], "running": [],
+                 "cloudrun": {"month_spend_usd": 10.0, "monthly_budget_usd": 120.0,
+                              "cooldown_reason": "quota exceeded"}},
+                {"name": "cr-off", "online": False, "on_demand": True, "status": "disabled",
+                 "slots": {"light": 2}, "used": {}, "locks": [], "running": []},
+                # 兼容未带 status 字段的旧 hub：仍按 online 布尔回退，不能误判成 offline。
+                {"name": "cr-legacy", "online": True, "on_demand": True,
+                 "slots": {"light": 2}, "used": {}, "locks": [], "running": []},
+            ],
+            "queued": [],
+        }
+        fake = mock.Mock()
+        fake.get_json.return_value = state
+        args = argparse.Namespace(json=False, hub=None, token=None)
+        buffer = io.StringIO()
+        with mock.patch.object(cli_module, "_client", return_value=fake), \
+                contextlib.redirect_stdout(buffer):
+            cli_module.cmd_hosts(None, args)
+        output = buffer.getvalue()
+        self.assertRegex(output, r"cr-ready\s+online\s+")
+        self.assertRegex(output, r"cr-budget\s+over-budget\s+")
+        self.assertRegex(output, r"cr-cool\s+cooling\s+")
+        self.assertRegex(output, r"cr-off\s+disabled\s+")
+        self.assertRegex(output, r"cr-legacy\s+online\s+")
+        self.assertIn("spend=$120.26/$120.00", output)
+        self.assertIn("on_budget_exceeded=queue", output)
+        self.assertIn("cooldown_reason=quota exceeded", output)
+        # 空闲按需主机不展示上一台容器遗留的磁盘统计。
+        self.assertNotIn("disk_free=2.1G", output)
+
+        lines = "\n".join(doctor_module.host_lines(state))
+        self.assertIn("host cr-ready: online queue=0", lines)
+        self.assertIn("host cr-budget: over-budget queue=0", lines)
+        self.assertIn("host cr-cool: cooling queue=0", lines)
+        self.assertIn("host cr-off: disabled queue=0", lines)
+        self.assertIn("host cr-legacy: online queue=0", lines)
+        self.assertNotIn("disk_free=2.1G", lines)
+
 
 class DryRunTests(unittest.TestCase):
     """A：提交前打印最终生效的 slot/locks/timeout 与命中的规则。"""

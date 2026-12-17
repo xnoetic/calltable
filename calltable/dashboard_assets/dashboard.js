@@ -22,7 +22,7 @@
     openJobId: null,
     openHostModal: null,
     prevJobs: new Map(),      // id -> status
-    prevHosts: new Map(),     // name -> { online, disk_low, draining }
+    prevHosts: new Map(),     // name -> { online, status, disk_low, draining }
     feed: [],
     feedSeen: new Set(),
     feedBooted: false,
@@ -405,8 +405,12 @@
       app.feedBooted = true;
       const seed = [];
       hosts.forEach(function (h) {
-        app.prevHosts.set(h.name, { online: !!h.online, disk_low: !!h.disk_low, draining: !!h.draining });
-        if (!h.online) {
+        const info = hostStatusInfo(h);
+        app.prevHosts.set(h.name, { online: !!h.online, status: info.status, disk_low: !!h.disk_low, draining: !!h.draining });
+        if (info.paused) {
+          seed.push({ key: 'init:od:' + h.name + ':' + info.status, ts: h.last_seen || state.server_time,
+            lvl: info.feedLvl, lvlCls: info.feedCls, text: h.name + ' ' + info.shortLabel, hostName: h.name });
+        } else if (!h.online) {
           seed.push({ key: 'init:off:' + h.name, ts: h.last_seen || state.server_time,
             lvl: 'ERR', lvlCls: 'lvl-bad', text: h.name + ' 离线', hostName: h.name });
         } else if (h.disk_low) {
@@ -448,15 +452,17 @@
 
     hosts.forEach(function (h) {
       const prev = app.prevHosts.get(h.name);
-      const cur = { online: !!h.online, disk_low: !!h.disk_low, draining: !!h.draining };
+      const info = hostStatusInfo(h);
+      const cur = { online: !!h.online, status: info.status, disk_low: !!h.disk_low, draining: !!h.draining };
       if (prev) {
-        if (prev.online !== cur.online) {
+        if (prev.status !== cur.status) {
+          const recovered = info.available && !prev.online;
           pushFeed({
-            key: 'host:on:' + h.name + ':' + cur.online + ':' + Math.floor(Date.now() / 5000),
+            key: 'host:st:' + h.name + ':' + cur.status + ':' + Math.floor(Date.now() / 5000),
             ts: state.server_time || Date.now() / 1000,
-            lvl: cur.online ? 'OK' : 'ERR',
-            lvlCls: cur.online ? 'lvl-ok' : 'lvl-bad',
-            text: h.name + (cur.online ? ' 恢复在线' : ' 离线'),
+            lvl: recovered ? 'OK' : info.feedLvl,
+            lvlCls: recovered ? 'lvl-ok' : info.feedCls,
+            text: h.name + ' ' + (recovered ? (info.onDemand ? '恢复可用' : '恢复在线') : info.shortLabel),
             hostName: h.name,
           });
         }
@@ -542,7 +548,9 @@
 
     const elHosts = $('kpi-hosts');
     setText(elHosts, online + '/' + hosts.length);
-    elHosts.parentElement.dataset.tone = !hosts.length ? '' : (online < hosts.length ? 'bad' : 'ok');
+    const hasSevereOffline = hosts.some(function (h) { return hostStatusInfo(h).severe; });
+    elHosts.parentElement.dataset.tone = !hosts.length ? ''
+      : (hasSevereOffline ? 'bad' : (online < hosts.length ? 'warn' : 'ok'));
 
     const elToday = $('kpi-today');
     if (badToday > 0) {
@@ -567,7 +575,16 @@
     }
     if (state && state.hosts) {
       state.hosts.forEach(function (h) {
-        if (!h.online) {
+        const info = hostStatusInfo(h);
+        if (info.paused) {
+          if (info.status === 'disabled') return;
+          const cr = h.cloudrun || null;
+          const extra = (info.status === 'over_budget' && cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null)
+            ? ' (' + fmtUsd(cr.month_spend_usd) + '/' + fmtUsd(cr.monthly_budget_usd) + ')'
+            : '';
+          items.push('<span class="alert-item"><button type="button" class="alert-link" data-focus-host="' +
+            esc(h.name) + '">' + esc(h.name) + '</button> ' + esc(info.shortLabel) + esc(extra) + '</span>');
+        } else if (!h.online) {
           severe = true;
           items.push('<span class="alert-item"><button type="button" class="alert-link" data-focus-host="' +
             esc(h.name) + '">' + esc(h.name) + '</button> 离线</span>');
@@ -596,6 +613,122 @@
   }
 
   /* ----------------------------------------------------------------- hosts */
+  const ON_DEMAND_STATUS = {
+    ready: {
+      shortLabel: '在线',
+      idleText: '按需待命',
+      tag: '',
+      tagCls: '',
+      bannerTone: '',
+      feedLvl: 'OK',
+      feedCls: 'lvl-ok',
+    },
+    over_budget: {
+      shortLabel: '预算已用完',
+      idleText: '本月预算已用完 · 下月 1 日恢复',
+      tag: '预算已用完',
+      tagCls: 'tag-warn',
+      bannerTone: 'warn',
+      feedLvl: 'WARN',
+      feedCls: 'lvl-warn',
+    },
+    cooling_down: {
+      shortLabel: '冷却中',
+      idleText: '拉起冷却中 · 暂不接新任务',
+      tag: '冷却中',
+      tagCls: 'tag-warn',
+      bannerTone: 'warn',
+      feedLvl: 'WARN',
+      feedCls: 'lvl-warn',
+    },
+    disabled: {
+      shortLabel: '已停用',
+      idleText: '已停用 · 暂不接新任务',
+      tag: '已停用',
+      tagCls: 'tag-muted',
+      bannerTone: 'muted',
+      feedLvl: 'INFO',
+      feedCls: 'lvl-info',
+    },
+  };
+
+  function fmtUsd(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '';
+    return '$' + n.toFixed(2);
+  }
+
+  function onDemandStatus(host) {
+    if (!host || !host.on_demand) return '';
+    const raw = String(host.status || '');
+    if (ON_DEMAND_STATUS[raw]) return raw;
+    return host.online ? 'ready' : '';
+  }
+
+  function hostStatusInfo(host) {
+    const od = onDemandStatus(host);
+    if (od) {
+      const base = ON_DEMAND_STATUS[od];
+      return {
+        onDemand: true,
+        status: od,
+        available: od === 'ready',
+        paused: od !== 'ready',
+        severe: false,
+        shortLabel: base.shortLabel,
+        idleText: base.idleText,
+        tag: base.tag,
+        tagCls: base.tagCls,
+        bannerTone: base.bannerTone,
+        feedLvl: base.feedLvl,
+        feedCls: base.feedCls,
+      };
+    }
+    const online = !!(host && host.online);
+    return {
+      onDemand: !!(host && host.on_demand),
+      status: online ? 'online' : 'offline',
+      available: online,
+      paused: false,
+      severe: !online,
+      shortLabel: online ? '在线' : '离线',
+      idleText: online ? '空闲' : '离线',
+      tag: online ? '' : '离线',
+      tagCls: online ? '' : 'tag-bad',
+      bannerTone: online ? '' : 'bad',
+      feedLvl: online ? 'OK' : 'ERR',
+      feedCls: online ? 'lvl-ok' : 'lvl-bad',
+    };
+  }
+
+  function onDemandNoticeText(host) {
+    const info = hostStatusInfo(host);
+    if (!info.paused) return '';
+    const cr = host.cloudrun || null;
+    if (info.status === 'over_budget') {
+      const spendPart = (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null)
+        ? '本月估算 ' + fmtUsd(cr.month_spend_usd) + ' / ' + fmtUsd(cr.monthly_budget_usd) + ' · '
+        : '本月预算已用完 · ';
+      const policyPart = (cr && cr.on_budget_exceeded === 'fail')
+        ? '直投任务将直接失败，下月 1 日（UTC）恢复'
+        : '新任务继续排队，下月 1 日（UTC）恢复';
+      return spendPart + policyPart;
+    }
+    if (info.status === 'cooling_down') {
+      const bits = ['拉起冷却中，暂时不接新任务'];
+      if (cr && cr.cooldown_until) {
+        const rem = Math.max(0, cr.cooldown_until - Date.now() / 1000);
+        if (rem > 0) bits.push('约 ' + fmtDur(rem) + ' 后恢复');
+      }
+      if (cr && cr.cooldown_reason) bits.push(cr.cooldown_reason);
+      return bits.join(' · ');
+    }
+    if (info.status === 'disabled') {
+      return '配置中已停用，暂时不接新任务';
+    }
+    return '';
+  }
+
   function slotCellsHtml(used, limit) {
     const cap = Math.max(0, Number(limit) || 0);
     const cur = Math.max(0, Number(used) || 0);
@@ -611,6 +744,11 @@
   }
 
   function hostStateClass(host) {
+    const info = hostStatusInfo(host);
+    if (info.paused) {
+      if (info.status === 'disabled') return 'state-disabled';
+      return (host.running || []).length > 0 ? 'state-warn' : 'state-paused';
+    }
     if (!host.online) return 'state-offline';
     if (host.disk_low) return 'state-bad';
     const slots = host.slots || {};
@@ -622,6 +760,17 @@
   }
 
   function hostSummaryLine(host) {
+    if (host.on_demand) {
+      const bits = [];
+      const cr = host.cloudrun || null;
+      if (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null) {
+        bits.push('按需 · ' + fmtUsd(cr.month_spend_usd) + '/' + fmtUsd(cr.monthly_budget_usd));
+      } else {
+        bits.push('按需 Cloud Run');
+      }
+      if ((host.locks || []).length) bits.push('锁 ' + host.locks.join(','));
+      return bits.slice(0, 2).join(' · ');
+    }
     const sys = host.system || {};
     const bits = [];
     if ((host.locks || []).length) bits.push('锁 ' + host.locks.join(','));
@@ -634,39 +783,58 @@
 
   function hostTelemetryHtml(host, group) {
     const sys = host.system || {};
+    const info = hostStatusInfo(host);
     const rows = [];
     const add = function (k, v, wide) {
       if (v == null || v === '') return;
       rows.push('<div class="kv' + (wide ? ' wide' : '') + '"><span class="kv-k">' + esc(k) +
         '</span><span class="kv-v">' + esc(v) + '</span></div>');
     };
-    add('OS', host.os || '–');
-    add('版本', host.version ? 'v' + host.version : '–');
-    add('心跳', fmtAgo(host.last_seen));
-    if (group) add('分组', group);
-    if (host.worker) add('Worker', host.worker);
-    if (sys.disk_free_gb != null) {
-      const runs = sys.disk_runs_gb != null
-        ? ' / runs ' + (sys.disk_runs_partial ? '≥' : '') + sys.disk_runs_gb + 'G'
-        : '';
-      add('磁盘', '余 ' + sys.disk_free_gb + 'G' + runs);
+    if (host.on_demand) {
+      const cr = host.cloudrun || null;
+      add('模式', '按需 Cloud Run');
+      add('状态', info.shortLabel);
+      if (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null) {
+        add('本月估算', fmtUsd(cr.month_spend_usd) + ' / ' + fmtUsd(cr.monthly_budget_usd));
+      }
+      if (cr && cr.on_budget_exceeded) {
+        add('超限策略', cr.on_budget_exceeded === 'fail' ? '直接失败' : '继续排队');
+      }
+      if (host.last_seen) add('最近活动', fmtAgo(host.last_seen));
+    } else {
+      add('OS', host.os || '–');
+      add('版本', host.version ? 'v' + host.version : '–');
+      add('心跳', fmtAgo(host.last_seen));
     }
-    if (sys.mem_free_gb != null) add('内存', sys.mem_free_gb + ' / ' + (sys.mem_total_gb || '?') + 'G');
-    if (sys.load1 != null && sys.load1 !== '') add('Load', String(sys.load1));
+    if (group) add('分组', group);
+    if (host.worker && (!host.on_demand || (host.running || []).length)) add('Worker', host.worker);
+    if (!host.on_demand || (host.running || []).length) {
+      if (sys.disk_free_gb != null) {
+        const runs = sys.disk_runs_gb != null
+          ? ' / runs ' + (sys.disk_runs_partial ? '≥' : '') + sys.disk_runs_gb + 'G'
+          : '';
+        add('磁盘', '余 ' + sys.disk_free_gb + 'G' + runs);
+      }
+      if (sys.mem_free_gb != null) add('内存', sys.mem_free_gb + ' / ' + (sys.mem_total_gb || '?') + 'G');
+      if (sys.load1 != null && sys.load1 !== '') add('Load', String(sys.load1));
+    }
     if ((host.locks || []).length) add('锁', host.locks.join(', '), true);
     if ((host.labels || []).length) add('标签', host.labels.join(', '), true);
     if (host.note) add('备注', host.note, true);
-    if (!rows.length) add('状态', host.online ? '在线' : '离线');
+    if (!rows.length) add('状态', info.shortLabel);
     return rows.join('');
   }
 
-  function hostTagsHtml(host, group) {
+  function hostTagsHtml(host, group, inModal) {
+    const info = hostStatusInfo(host);
     const tags = [];
     if (group) tags.push('<span class="tag">' + esc(group) + '</span>');
-    if (host.on_demand) tags.push('<span class="tag">按需</span>');
-    if (!host.online) tags.push('<span class="tag tag-bad">离线</span>');
+    if (host.on_demand && (inModal || !info.paused)) tags.push('<span class="tag">按需</span>');
+    if (info.paused) tags.push('<span class="tag ' + esc(info.tagCls) + '">' + esc(info.tag) + '</span>');
+    else if (!host.online) tags.push('<span class="tag tag-bad">离线</span>');
     else if (host.disk_low) tags.push('<span class="tag tag-bad">盘紧</span>');
     else if (host.draining) tags.push('<span class="tag tag-warn">排空</span>');
+    if (info.paused && host.draining) tags.push('<span class="tag tag-warn">排空</span>');
     if (host.queue) tags.push('<span class="tag tag-warn">排 ' + esc(host.queue) + '</span>');
     if ((host.locks || []).length) tags.push('<span class="tag tag-run">锁 ' + esc(host.locks.length) + '</span>');
     return tags.join('');
@@ -735,15 +903,17 @@
       if ((groups[g] || []).indexOf(host.name) >= 0) group = g;
     });
 
+    const info = hostStatusInfo(host);
     const stCls = hostStateClass(host);
     const led = $('hm-led');
     led.className = 'host-led ' + (
       stCls === 'state-run' ? 'modal-led-run' :
-      stCls === 'state-warn' ? 'modal-led-warn' :
+      (stCls === 'state-warn' || stCls === 'state-paused') ? 'modal-led-warn' :
+      stCls === 'state-disabled' ? 'modal-led-muted' :
       (stCls === 'state-bad' || stCls === 'state-offline') ? 'modal-led-bad' : 'modal-led-ok'
     );
     setText($('hm-title'), host.name);
-    $('hm-tags').innerHTML = hostTagsHtml(host, group);
+    $('hm-tags').innerHTML = hostTagsHtml(host, group, true);
 
     const runs = host.running || [];
     const queuedForHost = (app.lastState.queued || []).filter(function (j) {
@@ -752,6 +922,13 @@
     const sys = host.system || {};
 
     const secs = [];
+    const odNotice = onDemandNoticeText(host);
+    if (odNotice) {
+      const bannerCls = info.bannerTone === 'muted' ? 'banner-alert is-muted' : 'banner-alert is-warn';
+      secs.push('<div class="banner ' + bannerCls + '" style="margin-top:0"><span class="tag ' +
+        esc(info.tagCls || 'tag-warn') + '">' + esc(info.tag || info.shortLabel) + '</span>' +
+        '<span class="alert-item">' + esc(odNotice) + '</span></div>');
+    }
     if (host.disk_low && sys.disk_reason) {
       secs.push('<div class="banner banner-alert" style="margin-top:0"><span class="tag tag-bad">盘紧</span>' +
         '<span class="alert-item">' + esc(sys.disk_reason) + '</span></div>');
@@ -793,8 +970,8 @@
 
     secs.push(
       '<section class="modal-sec">' +
-        '<div class="modal-sec-head"><span>系统遥测</span><span class="mono">' +
-          esc(host.online ? '在线' : '离线') + '</span></div>' +
+        '<div class="modal-sec-head"><span>' + (host.on_demand ? '主机信息' : '系统遥测') + '</span><span class="mono">' +
+          esc(info.shortLabel) + '</span></div>' +
         '<div class="modal-kv-grid">' + hostTelemetryHtml(host, group) + '</div>' +
       '</section>'
     );
@@ -837,7 +1014,7 @@
       (groups[g] || []).forEach(function (m) { membership[m] = g; });
     });
     const online = hosts.filter(function (h) { return h.online; }).length;
-    setText($('hosts-meta'), online + '/' + hosts.length + ' 在线');
+    setText($('hosts-meta'), online + '/' + hosts.length + ' 可用');
 
     if (!hosts.length) {
       box.classList.add('is-empty');
@@ -861,11 +1038,12 @@
         existing.delete(host.name);
       }
 
+      const info = hostStatusInfo(host);
       const stCls = hostStateClass(host);
       card.className = 'host-bay ' + stCls;
       setText(card.querySelector('.host-name'), host.name);
 
-      const tagsSig = hostTagsHtml(host, membership[host.name]);
+      const tagsSig = hostTagsHtml(host, membership[host.name], false);
       const tagsEl = card.querySelector('.host-tags');
       if (tagsEl.dataset.sig !== tagsSig) {
         tagsEl.innerHTML = tagsSig;
@@ -891,7 +1069,9 @@
               '" title="查看全部 ' + esc(runs.length) + ' 个运行中任务">+' + esc(extraRuns) + '</button>'
             : '');
       } else {
-        runsHtml = '<div class="host-idle-line">' + (host.online ? '空闲' : '离线') + '</div>';
+        const idleCls = info.bannerTone === 'warn' ? ' is-warn' : (info.bannerTone === 'muted' ? ' is-muted' : '');
+        runsHtml = '<div class="host-idle-line' + idleCls + '" title="' + esc(info.idleText) + '">' +
+          '<span class="host-idle-line-txt">' + esc(info.idleText) + '</span></div>';
       }
       const runsEl = card.querySelector('.host-runs');
       if (runsEl.dataset.sig !== runsHtml) {
@@ -928,7 +1108,7 @@
     });
     const names = Object.keys(totals).sort();
     if (!names.length) {
-      box.innerHTML = '<div class="feed-empty" style="padding:2px 0">无在线槽位</div>';
+      box.innerHTML = '<div class="feed-empty" style="padding:2px 0">无可用槽位</div>';
       return;
     }
     const rows = names.map(function (name) {
@@ -948,7 +1128,7 @@
         '</div>';
     }).join('');
     box.innerHTML = rows +
-      '<div class="matrix-foot"><span>在线 ' + esc(onlineHosts) + '/' + esc((hosts || []).length) + '</span>' +
+      '<div class="matrix-foot"><span>可用 ' + esc(onlineHosts) + '/' + esc((hosts || []).length) + '</span>' +
       '<span>活跃锁 ' + esc(locks) + '</span></div>';
   }
 

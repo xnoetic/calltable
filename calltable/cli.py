@@ -20,7 +20,7 @@ from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
 from .profiles import find_profile, load_profiles, resolve_job, resolve_host
 from .seed import SeedError, mirror_root_for, seed as seed_mirror
-from .util import human_bytes, human_duration, parse_duration
+from .util import host_status_label, human_bytes, human_duration, parse_duration
 from .webhooks import validate_url
 
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "error")
@@ -1051,7 +1051,7 @@ def cmd_hosts(config: Config, args) -> int:
     membership = {member: name for name, members in groups.items()
                   for member in members}
     for host in sorted(state["hosts"], key=lambda h: (not h["online"], h["name"])):
-        alive = "online" if host["online"] else "offline"
+        alive = host_status_label(host)
         slot_text = " ".join(
             f"{name}:{host['used'].get(name, 0)}/{limit}"
             for name, limit in (host["slots"] or {}).items()) or "no-slots"
@@ -1062,12 +1062,22 @@ def cmd_hosts(config: Config, args) -> int:
             flags += " DRAINING"
         if host.get("disk_low"):
             flags += " DISK_LOW"
-        print(f"{host['name']:<10} {alive:<8} group={group:<8} "
+        print(f"{host['name']:<10} {alive:<12} group={group:<8} "
               f"{slot_text:<28} locks={locks} "
               f"queue={host.get('queue', 0)}{flags}")
         system = host.get("system") or {}
-        if system:
-            detail = []
+        detail = []
+        cloudrun = host.get("cloudrun") or {}
+        if cloudrun and cloudrun.get("monthly_budget_usd") is not None:
+            detail.append(
+                f"spend=${float(cloudrun.get('month_spend_usd') or 0):.2f}/"
+                f"${float(cloudrun['monthly_budget_usd']):.2f}"
+            )
+            if host.get("status") == "over_budget" and cloudrun.get("on_budget_exceeded"):
+                detail.append(f"on_budget_exceeded={cloudrun['on_budget_exceeded']}")
+            if host.get("status") == "cooling_down" and cloudrun.get("cooldown_reason"):
+                detail.append(f"cooldown_reason={cloudrun['cooldown_reason']}")
+        if system and (not host.get("on_demand") or host.get("running")):
             if system.get("disk_free_gb") is not None:
                 detail.append(f"disk_free={system['disk_free_gb']}G")
             if system.get("disk_runs_gb") is not None:
@@ -1082,8 +1092,8 @@ def cmd_hosts(config: Config, args) -> int:
                 detail.append(f"max_jobs={system['max_jobs']}")
             if system.get("disk_reason"):
                 detail.append(f"disk_low_reason={system['disk_reason']}")
-            if detail:
-                print(f"    {' '.join(detail)}")
+        if detail:
+            print(f"    {' '.join(detail)}")
         for job in host["running"]:
             print(f"    > {job['id']} {job['project']} {job.get('label', '')}")
     if state["queued"]:
