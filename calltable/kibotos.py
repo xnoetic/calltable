@@ -711,7 +711,7 @@ class HttpKibotosAPI(KibotosAPI):
 
 
 def _kill(proc: subprocess.Popen) -> None:
-    if os.name != "nt":
+    if os.name != "nt" and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -853,7 +853,7 @@ class KibotosDriver(EphemeralDriver):
         if workspace is None:
             return ExecutionStatus(True, "workspace no longer exists")
         status = workspace.get("status")
-        if status == "deleting":
+        if status in ("deleting", "deleted"):
             return ExecutionStatus(True, workspace_detail(workspace))
         if status in ("stopping", "stopped", "failed"):
             # 停机不等于停止计费：根盘还在，必须删。
@@ -867,7 +867,8 @@ class KibotosDriver(EphemeralDriver):
     def find_execution(self, settings, job_id):
         for workspace in self.api.list_workspaces(
                 settings, labels={"calltable.job": label_value(job_id)}):
-            if workspace.get("id") and workspace.get("status") != "deleting":
+            if (workspace.get("id")
+                    and workspace.get("status") not in ("deleting", "deleted")):
                 return str(workspace["id"])
         return ""
 
@@ -904,9 +905,9 @@ def create_provider(hub, api: KibotosAPI | None = None) -> EphemeralProvisioner:
             if not settings.enabled:
                 continue
             if not settings.api_key:
-                hub._warn(f"kibotos host {host}: no API key (set "
-                          f"{settings.api_key_env or 'api_key'}); launches will fail")
+                hub.warn(f"kibotos host {host}: no API key (set "
+                         f"{settings.api_key_env or 'api_key'}); launches will fail")
             if not shutil.which(settings.curl or "curl"):
-                hub._warn(f"kibotos host {host}: curl not found; it is needed to "
-                          "start executors")
+                hub.warn(f"kibotos host {host}: curl not found; it is needed to "
+                         "start executors")
     return provisioner

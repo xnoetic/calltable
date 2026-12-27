@@ -670,6 +670,26 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(self.api.deleted, ["wks_1"])
         self.assertIn("host_memory_exhausted", self.store.job(job["id"])["error"])
 
+    def test_deleted_workspace_is_finished_and_skipped_in_lookup(self):
+        job = self.submit()
+        self.tick()
+        self.api.workspaces["wks_1"]["status"] = "deleted"
+        driver = KibotosDriver(self.api)
+        host_settings = self.hub.providers.get("kibotos").settings["kb"]
+        self.assertEqual(driver.find_execution(host_settings, job["id"]), "")
+        status = driver.describe(host_settings, "wks_1")
+        self.assertTrue(status.finished)
+        self.assertFalse(status.needs_cleanup)
+
+    def test_kill_skips_killpg_once_process_already_exited(self):
+        proc = mock.Mock(pid=4242)
+        proc.poll.return_value = 0
+        with mock.patch.object(kibotos.os, "killpg", create=True) as killpg:
+            kibotos._kill(proc)
+        killpg.assert_not_called()
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once()
+
     def test_unknown_status_is_not_an_end(self):
         job = self.submit()
         self.tick()

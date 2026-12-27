@@ -201,7 +201,7 @@ class PublicInterfaceTests(HubCase):
                          "[hub] WARNING: one\n[hub] WARNING: two\n")
 
     def test_cloudrun_does_not_touch_private_hub_members(self):
-        for name in ("cloudrun.py", "provider.py"):
+        for name in ("cloudrun.py", "provider.py", "kibotos.py"):
             with self.subTest(name):
                 source = (Path(gitops.__file__).parent / name).read_text(
                     encoding="utf-8")
