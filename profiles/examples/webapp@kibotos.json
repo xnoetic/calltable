@@ -1,0 +1,24 @@
+{
+  "name": "webapp@kibotos",
+  "project": "webapp",
+  "host": "kibotos",
+  "slot": "light",
+  "locks": [],
+  "timeout": "45m",
+  "artifacts": ["**/test-results/*.xml"],
+  "rules": [
+    {"match": "integration|gate\\.sh", "slot": "heavy", "timeout": "2h"}
+  ],
+  "kibotos": {
+    "template": {"id": "kibotos-coding", "tag": "latest"},
+    "packs": [],
+    "use_exec_pack": true,
+    "base_image": "node:24-bookworm",
+    "install": [
+      "corepack enable"
+    ],
+    "env": {"CI": "1"},
+    "user": ""
+  },
+  "note": "Example: a Node project (\"webapp\") on the Kibotos host. As written it uses pack mode: the published kibotos-coding template plus the host's exec_pack; base_image, install and env are ignored. For a self-contained template run `ct kibotos template --project webapp --apply`, which builds one from base_image, install, env and user; then set template to the returned tpl_... id and use_exec_pack to false."
+}

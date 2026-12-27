@@ -27,7 +27,8 @@
 * **hub**：唯一的权威调度器。一个 SQLite 数据库，命名锁、按主机划分的槽位、日志和产物存储，外加一页控制室看板（暗/亮双主题、主机详情弹窗、行内展开任务详情和实时动态栏）。
 * **执行器**：每台机器一个。认领任务，检出确切的那个提交，在隔离的进程树里跑命令，实时回传日志和采样。
 * **Cloud Run 主机**：可选，按需拉起的执行器。主机可以由 Google Cloud Run job 承载，队列空着时什么都不跑，也不计费。
-* **CLI**：`ct run / ls / show / logs / cancel / wait / hosts / drain / seed / doctor / setup / self-update / cloudrun`。
+* **Kibotos 主机**：同样按需，每个任务一台 [Kibotos](https://docs.kibo.to) microVM。
+* **CLI**：`ct run / ls / show / logs / cancel / wait / hosts / drain / seed / doctor / setup / self-update / cloudrun / kibotos`。
 
 只需要 Python 3.12+ 标准库、SQLite 和 `git` 命令行。
 
@@ -52,6 +53,7 @@
 * [工作原理](#工作原理)
 * [快速开始](#快速开始)
 * [Cloud Run 主机](#cloud-run-主机)
+* [Kibotos 主机](#kibotos-主机)
 * [CLI](#cli)
 * [给 AI agent 用](#给-ai-agent-用)
 * [配置](#配置)
@@ -121,7 +123,7 @@
 * **槽位按主机配置**（`heavy: 2, light: 1`，…）。主机没配置的槽位，上限是 0；不配上限不等于“并发不限”。槽位按类别限制，执行器的 `max_jobs` 限制总数。执行器在心跳里报告它，主机在跑的任务到了这个数，hub 就不再给它派任务，组任务会交给下一个成员，而不是一直等它。
 * **每个任务独立检出**：`git clone --shared --no-checkout` 加一次 detached 检出。刻意不用 `git worktree`，因为并发的 worktree 共享 `refs/remotes/origin/main`，会互相覆盖。
 * **代码以 bundle 传输。** 客户端上传增量 bundle，hub 把它导入 bare mirror，执行器再下载。链路慢时，可以用 `ct seed` 从本地检出预先填好 mirror。
-* **两类主机。** 静态主机上有常驻执行器，自己认领任务。provider 主机（`"provider": "cloudrun"`）没有执行器：hub 替它预留任务，再为这个任务启动一个容器。见 [Cloud Run 主机](#cloud-run-主机)。
+* **两类主机。** 静态主机上有常驻执行器，自己认领任务。provider 主机（`"provider": "cloudrun"` 或 `"kibotos"`）没有执行器：hub 替它预留任务，再为这个任务启动一个容器或 microVM。见 [Cloud Run 主机](#cloud-run-主机)和 [Kibotos 主机](#kibotos-主机)。
 * **Tailscale 可选。** 代码里没有哪里依赖 Tailscale：hub 用任意地址都行，走 HTTP/HTTPS 加 bearer token。Tailscale 只是给同一套部署提供一个方便的私有网络（见 `ct doctor`）。
 
 ## 快速开始
@@ -162,7 +164,7 @@ cp config.example.json config.exec.json   # 设置 exec_host、hub_url、token�
 python -m calltable exec --config config.exec.json
 ```
 
-没有闲置的机器？跳过执行器，让 hub 按需启动容器：见 [Cloud Run 主机](#cloud-run-主机)。
+没有闲置的机器？跳过执行器，让 hub 按需启动容器或 microVM：见 [Cloud Run 主机](#cloud-run-主机)和 [Kibotos 主机](#kibotos-主机)。
 
 部署辅助文件在 `deploy/` 里（`systemd` unit 和 slice、先 drain 再重启的脚本、跑交互式桌面测试用的 Windows 登录任务、一个 WSL 任务）。
 
@@ -352,6 +354,117 @@ Cloud Run 的文件系统在内存里：检出的代码会占用内存配额。�
 | `enabled` | `true` | 设为 `false` 后不再拉起新的 execution |
 | `gcloud` | 从 `PATH` 中查找 | hub 机器上 `gcloud` 可执行文件的路径 |
 
+## Kibotos 主机
+
+`"provider": "kibotos"` 的主机给每个任务单独一台 [Kibotos](https://docs.kibo.to) Workspace（microVM）。hub 建好 Workspace，在里面启动执行器，任务结束后删除。调度、槽位、预算、冷却和[溢出组](#溢出组cloud-run-兜底)与 Cloud Run 主机相同，那一节里的“Cloud Run 主机”换成“Kibotos 主机”、profile 换成 `<project>@kibotos` 即可。一个任务最多保留一台按需主机，不论属于哪个 provider。
+
+这个 provider 目前只用假服务测试过（见[测试](#测试)），还没有用真实的 Kibotos 账号跑过。先用一个小任务和较低的预算试。
+
+### 配置 Kibotos 主机
+
+hub 机器上需要支持 HTTP/2 的 `curl`。Kibotos 命令行（`kibo`）只有下面两条构建命令用到，用它自己的登录状态。
+
+**1. 添加主机**（见 `config.example.json`），并在 hub 进程的环境里设置它引用的变量：
+
+```json
+"kibotos": {
+  "slots": {"heavy": 2, "light": 4},
+  "provider": "kibotos",
+  "kibotos": {
+    "api_key_env": "KIBOTOS_API_KEY",
+    "zone": "nrt-1",
+    "template": "kibotos-coding",
+    "exec_pack": "pck_REPLACE_ME",
+    "hub_url": "http://100.64.0.10:8091",
+    "tailscale_authkey_env": "CALLTABLE_KIBOTOS_TS_AUTHKEY"
+  }
+}
+```
+
+API key 需要 `workspaces:read` 和 `workspaces:write`。
+
+**2. 把执行器放进 Workspace。** 有两种方式：
+
+* **Pack 模式**，上手最快。所有项目共用一个装着执行器和 Tailscale 的 Pack，只读挂载，可以配任何带 `git` 和 Python 3.12+ 的 Template。构建一次，把返回的 id 填进 `exec_pack`：
+
+  ```bash
+  ct kibotos pack            # 写出构建上下文并打印命令（只打印，不执行）
+  ct kibotos pack --apply
+  ct kibotos pack --pack-id pck_... --apply   # 以后升级时：新增一个 Revision
+  ```
+
+* **自包含 Template**，适合有自己工具链的项目。按项目 profile 里 `kibotos` 段的 `base_image`、`install`、`env`、`user` 构建（见 `profiles/examples/webapp@kibotos.json`）：
+
+  ```bash
+  ct kibotos template --project webapp            # 只打印，不执行
+  ct kibotos template --project webapp --apply
+  ct kibotos template --project webapp --template-id tpl_... --apply   # 新 Revision
+  ```
+
+  然后把 profile 的 `kibotos.template` 设为返回的 `tpl_...`，并写 `"use_exec_pack": false`。Kibotos 不允许 Template 以 root 运行，执行器用 `user` 指定的账号，默认 `calltable`。
+
+构建在 Kibotos 上进行，会产生费用，所以要显式加 `--apply`。升级 calltable 后要重新构建 Pack 或 Template。
+
+**3. 跑一个任务：**
+
+```bash
+ct run --project webapp --host kibotos --wait -- npm test
+ct kibotos status     # 本月至今的估算花费、预算、活跃的 Workspace
+```
+
+### 从 Workspace 访问 hub
+
+* **userspace Tailscale**：设置 `tailscale_authkey_env`，`hub_url` 填 hub 的 tailnet 地址。只有执行器访问 hub 的流量走 tailnet。auth key 用可复用、临时（ephemeral）、预批准、带 tag 的那种。
+* **不用 Tailscale**：`hub_url` 填 Workspace 能访问到的地址，例如 HTTPS 反向代理；或者让流量走 Kibotos Egress。主机或 profile 里的 `network` 会原样作为 Workspace 的网络策略传给 Kibotos。
+
+### 费用与清理
+
+Workspace 从创建起计费，停机后磁盘仍然计费，所以每条路径最后 hub 都会删除它：任务完成、取消、被顶替、拉起失败、hub 重启。删除失败会一直重试到 Kibotos 确认为止，期间仍计入预算。另有一道兜底：每台 Workspace 创建时都带到期时间，到点由 Kibotos 自己删除。
+
+估算用的是 [`nrt-1` 的公开价](https://kibo.to/pricing)：每 vCPU 小时 0.0010 美元，内存每 GiB 小时 0.0008 美元，磁盘超出 10 GiB 的部分每 GiB 每月 0.04 美元。默认资源的 `light` 任务约每小时 0.005 美元。估算不等于账单，实际用量也要看。
+
+Workspace 的 `/tmp` 是占用内存的文件系统，所以代码检出在执行器账号的主目录下；想换目录，在 Template 里设置 `CALLTABLE_WORK_DIR`。
+
+### 安全提示
+
+* 同一个 Kibotos 组织里，任何带 `workspaces:read` 的 API key 都能读 Workspace 里的全部文件，包括 root 的：检出的代码、构建产物、任务写下的任何内容。给 calltable 单独开一个组织，或者严格控制这类 key。
+* hub 把自己的 token（或 `hub_token`）、Tailscale key 和 git token 作为执行器的环境变量传给 Workspace。它们不会写进 hub 的日志、数据库和命令行，也会从任务的环境里去掉。但任务与执行器用同一个账号运行，要当作在那里跑的代码有能力拿到它们。
+* `kibotos.git` 和 [`cloudrun.git`](#代码经-github-中转cloudrungit) 一样经 git 远端中转代码，只是用 `token_env`（hub 进程的环境变量）代替 `token_secret`。公开仓库、无法确认可见性的仓库不会用来中转，代码改从 hub 取。
+
+### Kibotos 配置项参考
+
+所有配置项都在 `hosts.<name>.kibotos` 下。hub 没有 `public_url` 时 `hub_url` 必填。
+
+| 配置项 | 默认值 | 含义 |
+|---|---|---|
+| `api_url` | `https://api.kibo.to` | Kibotos API 地址，只接受 `https://` |
+| `api_key`、`api_key_env` | 无、`KIBOTOS_API_KEY` | API key，或存放它的环境变量名 |
+| `zone` | 组织默认 | 新 Workspace 所在可用区 |
+| `template` | 无 | profile 没写时用的 Template：id，或 `{"id", "tag"}` / `{"id", "revision"}` |
+| `exec_pack` | 无 | 执行器 Pack，写法同上；一台 Workspace 总共最多 4 个 Pack |
+| `entrypoint` | `calltable-kibotos-entrypoint` | 启动执行器的命令 |
+| `user` | Template 的账号 | 执行器用哪个账号运行 |
+| `hub_url` | hub 的 `public_url` | Workspace 访问 hub 用的 URL |
+| `hub_token` | hub 的 `token` | 执行器用的 token |
+| `tailscale_authkey`、`tailscale_authkey_env` | 无 | Tailscale auth key；没有就不启动 Tailscale |
+| `git_token`、`git_token_env` | 无 | profile 没写 token 时 `kibotos.git` 用的只读 token |
+| `network` | 无 | Workspace 的网络策略对象 |
+| `resources` | `light` 2 vCPU / 4Gi / 10Gi，`heavy` 8 vCPU / 16Gi / 20Gi | 每个槽位的 `cpu`（整数 vCPU）、`memory`、`disk` |
+| `monthly_budget_usd` | `120` | UTC 自然月的估算花费上限；`null` 表示不封顶 |
+| `on_budget_exceeded` | `queue` | `queue` 让任务继续等，`fail` 让任务直接失败 |
+| `cpu_price`、`memory_price`、`disk_price` | `nrt-1` 公开价 | 每 vCPU 秒、每 GiB 秒内存、每 GiB 秒磁盘的美元单价 |
+| `free_disk_gib`、`min_billed_seconds` | `10`、`1` | 不计费的磁盘额度、最短计费时间 |
+| `max_task_timeout`、`timeout_grace` | `3h`、`5m` | Workspace 到期时间上限，以及在任务超时之上追加的宽限 |
+| `ready_timeout`、`process_start_timeout` | `3m`、`30s` | 等 Workspace 可用、等执行器进程启动的最长时间 |
+| `attach_timeout`、`heartbeat_timeout` | `15m`、`15m` | 没人接管或没有心跳的 Workspace 多久后删除 |
+| `cleanup_grace` | `10s` | 任务结束后多久删除 |
+| `launch_cooldown` | `5m` | 组任务放回队列后暂停预留新任务多久；`0` 关闭 |
+| `reconcile_interval` | `30s` | 多久对账一次 |
+| `enabled` | `true` | 设为 `false` 后不再新建 Workspace |
+| `curl`、`kibo` | 从 `PATH` 中查找 | 两个程序的路径 |
+
+profile 的 `kibotos` 段里，`template`、`packs`（列表，排在 `exec_pack` 之后）、`use_exec_pack`、`user`、`network`、`git` 用于跑任务；`base_image`、`install`、`env`、`user` 用于 `ct kibotos template`。
+
 ## CLI
 
 ```
@@ -384,6 +497,7 @@ ct seed --project P --from <checkout> [--mirror-root DIR]
 ct doctor [--json] | ct setup | ct self-update | ct dashboard
 ct config show [--json]   （实际用的配置文件、hub、有没有 token、machines）
 ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply)
+ct kibotos status | pack | template --project P   (--apply)
 ```
 
 ### 取号回执、排队位置与预计时间 (0.3)
@@ -457,6 +571,7 @@ hub 和执行器共用一个 JSON 文件（`config.example.json` 是完整的起
 | `hub_extra_binds` | 同一端口上额外监听的地址列表，例如给[懒猫微服看板 app](deploy/lazycat/README.md) 反代用的网卡；鉴权不变 |
 | `hosts` | `{name: {slots: {heavy: n, light: m}, labels: [...], note}}` |
 | `hosts.<name>.provider`、`hosts.<name>.cloudrun` | 设为 `"cloudrun"` 时主机按需拉起；见[配置项参考](#配置项参考) |
+| `hosts.<name>.kibotos` | `"provider": "kibotos"` 主机的配置；见 [Kibotos 配置项参考](#kibotos-配置项参考) |
 | `groups` | `{group: [host, ...]}`，顺序即优先级 |
 | `exec_host`、`runs_root`、`mirror_root` | 执行器的身份和存储位置 |
 | `profiles_dir` | 从哪里加载 `*.json` profile |
@@ -520,7 +635,7 @@ profile 的文件名是 `<project>@<host>.json`。`project@*` 对这个项目在
 }
 ```
 
-`rules` 按顺序匹配；第一个命中的 `match`（对 `shlex.join` 拼出的命令做正则匹配）生效。规则里没写 `locks` 键就继承 profile 的锁，`"locks": []` 表示“这条规则不加锁”。CLI 上显式传的参数总是优先。`profiles/examples/` 里有 .NET、pnpm、pytest 和 Cloud Run 主机的示例，可以直接复制；它们**不会自动加载**。把需要的文件复制到 profile 目录顶层（或 hub 配置文件旁边），再改好 project/host 路径：
+`rules` 按顺序匹配；第一个命中的 `match`（对 `shlex.join` 拼出的命令做正则匹配）生效。规则里没写 `locks` 键就继承 profile 的锁，`"locks": []` 表示“这条规则不加锁”。CLI 上显式传的参数总是优先。`profiles/examples/` 里有 .NET、pnpm、pytest、Cloud Run 主机和 Kibotos 主机的示例，可以直接复制；它们**不会自动加载**。把需要的文件复制到 profile 目录顶层（或 hub 配置文件旁边），再改好 project/host 路径：
 
 ```bash
 cp profiles/examples/dotnet@runner-a.json profiles/dotnet@runner-a.json
@@ -557,7 +672,7 @@ ct run --dry-run verify        # 打印每个生效的值和它的来源
 * `ct run <词>` 只有在没有 `--`、且这个词是声明过的任务名时才算任务；`ct run -- <命令>` 永远按命令原样提交。
 * 选项要写在任务名前面：`ct run --slot heavy verify`。没有 `--` 时，第一个词是任务名、后面又有以 `-` 开头的词（`ct run verify --slot heavy`），`ct run` 在快照之前以退出码 2 报错，提示把选项挪到任务名前面，或者用 `--` 按命令原样提交。任务名后面跟的是普通词（`ct run verify extra`）时按命令原样提交，并在 stderr 提示没有当作任务。
 * `artifacts` 最多 100 条，每条最长 256 个字符、最多 4 段通配（连续的 `*` 算一段）。
-* 和主机有关的字段（`env_files`、`env`、`setup`、`memory_max`、`cpu_weight`、`slice`、`cloudrun`、`unsupported`）只能写在 hub 侧 profile 里，写进声明会被拒绝并说明原因。未知字段和格式错误在提交之前报错，并指出是哪个字段。
+* 和主机有关的字段（`env_files`、`env`、`setup`、`memory_max`、`cpu_weight`、`slice`、`cloudrun`、`kibotos`、`unsupported`）只能写在 hub 侧 profile 里，写进声明会被拒绝并说明原因。未知字段和格式错误在提交之前报错，并指出是哪个字段。
 * 没有这个文件时，行为和以前完全一样。
 
 完整格式见 [`spec/repo-declaration.md`](spec/repo-declaration.md)。本仓库自带一个，只声明了 `"project": "calltable"`（与 `bin/ci-local` 用的名字一致）；主机仍在命令行上给，因为 Linux 和 Windows 执行器要用不同的 Python 命令。
@@ -573,7 +688,7 @@ python -m unittest discover -s tests -t . -v     # 本机
 python bin/ci-local                              # 真实的执行器
 ```
 
-测试覆盖调度和锁、心跳对账、git 快照和增量 bundle、规则、磁盘水位、日志上限、进程树终止和采样、hub HTTP API、执行器、CLI/doctor/setup、端到端运行和崩溃恢复。0.3 新增的覆盖：排队位置和预计时间、长轮询、SSE 事件日志及其续传路径、webhook 签名、重试和持久化、幂等、排队心跳回收、从 0.2 数据库做 schema 迁移，以及兼容 0.2 的退路。Cloud Run provider 用假的 Cloud Run API 和假的 `gcloud` 测试，其中包括一次走真实容器入口的端到端运行；不会动任何云资源。
+测试覆盖调度和锁、心跳对账、git 快照和增量 bundle、规则、磁盘水位、日志上限、进程树终止和采样、hub HTTP API、执行器、CLI/doctor/setup、端到端运行和崩溃恢复。0.3 新增的覆盖：排队位置和预计时间、长轮询、SSE 事件日志及其续传路径、webhook 签名、重试和持久化、幂等、排队心跳回收、从 0.2 数据库做 schema 迁移，以及兼容 0.2 的退路。Cloud Run provider 用假的 Cloud Run API 和假的 `gcloud` 测试，其中包括一次走真实容器入口的端到端运行；不会动任何云资源。Kibotos provider 用同样的办法测试：本地假 API 加假 `curl`，在 Pack 和 Template 两种目录布局下走真实入口脚本。
 
 本仓库不用 GitHub Actions。全量测试通过 calltable 自己验证：`python bin/ci-local` 给工作区做快照，把 CI 会跑的同一组检查（`python --version`、`unittest discover -s tests -t .` 和 `python -m calltable --version`）并行提交到维护者的两台执行器：`devpc`（Linux，Python 3.12）和 `yiqipc`（Windows，Python 3.13）。每个任务的日志写到 `.ci-local/` 下，汇总里打印主机、任务 id、测试数、结果、耗时和日志路径；只要有一台主机没通过，命令就以非零状态退出。`--hosts devpc=python3,yiqipc=python` 覆盖目标主机和各自用的 python 命令（可以用它指向你自己的主机），`--slot` / `--timeout` 修改 hub 槽位和任务的时间预算，`--dry-run` 只打印命令，什么都不提交。测试夹具会创建真实的 git 仓库，所以执行器需要配置 git 身份和 `init.defaultBranch=main`。
 

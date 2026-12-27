@@ -172,7 +172,7 @@ calltable/
     "api_key_env": "KIBOTOS_API_KEY",
     "zone": "nrt-1",
     "template": "kibotos-coding",
-    "exec_pack": "calltable-exec",
+    "exec_pack": "pck_REPLACE_ME",
     "entrypoint": "calltable-kibotos-entrypoint",
     "hub_url": "http://100.64.0.10:8091",
     "tailscale_authkey_env": "TS_AUTHKEY",
@@ -346,7 +346,8 @@ EphemeralProvisioner._launch()
      - 优先检查脚本所在目录的上级（`SCRIPT_DIR/..`，Pack 挂载布局 `/opt/kibotos/packs/<mount>/bin/calltable-kibotos-entrypoint` → `/opt/kibotos/packs/<mount>/calltable`）；
      - 其次回退 `${CALLTABLE_ROOT:-/opt/calltable}`（自包含 Template 布局）。
    - **可选 userspace Tailscale**：当 `TS_AUTHKEY` 非空时，启动 `tailscaled --tun=userspace-networking --state=mem:` 并 `tailscale up`，把 `hub_proxy` 设为 `http://127.0.0.1:1055`，随即 `unset TS_AUTHKEY`；`TS_AUTHKEY` 为空时直接跳过（走直连 HTTPS 或 Kibotos Egress）。
-   - **非 root Git 兜底**：Pack 模式下不能修改只读系统配置，若当前环境未配置 `user.name`/`user.email`，设置 `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL`（或在用户级配置默认分支 `main` 与 `advice.detachedHead=false`），确保测试夹具与快照检出正常工作。
+   - **非 root Git 兜底**：Pack 模式下不能修改只读系统配置。入口写一份私有的系统级 git 配置（先写缺省身份、`init.defaultBranch=main`、`advice.detachedHead=false`，最后 include 原来的系统配置，原配置优先），用 `GIT_CONFIG_SYSTEM` 指向它；用户级和仓库级配置仍然优先，任务里的 git 也不受 `GIT_AUTHOR_*` 之类的环境变量影响。
+   - **工作目录**：默认 `$HOME/calltable-work`，可用 `CALLTABLE_WORK_DIR` 改根目录。不用 `/tmp`：Workspace 的 `/tmp` 是占内存的 tmpfs。
    - 写出临时 `config.json`（`"token": ""`，令牌保留在环境变量 `CALLTABLE_TOKEN` 中，不落盘；`"use_systemd": false`；`"max_jobs": 1`；`"min_free_gb": 0`；`"runs_max_gb": 0`；`"mirror_root"` 仅在 `/opt/calltable/mirrors` 可写时使用预置镜像，执行器要在里面 fetch；Template 构建时把它 chown 给运行用户）。
    - 最后执行 `python3 -m calltable exec --config "$STATE/config.json" --once --job-id "$CALLTABLE_JOB_ID"`（注意使用 `trap` 清理 `tailscaled` 时不要用 `exec` 吃掉清理钩子，而是透传退出码后由 `trap` 优雅退出）。
 
@@ -367,7 +368,7 @@ EphemeralProvisioner._launch()
 
 3. **`Template.Containerfile.template`**：
    - 基于 `ARG BASE_IMAGE=python:3.12-slim`，检查/安装 `git`、`python3 >= 3.12`、`ca-certificates`，复制静态 `tailscaled`/`tailscale`，执行 profile 的 `@@INSTALL@@`，写入 `calltable` 到 `/opt/calltable/calltable`、安装 `/usr/local/bin/calltable-kibotos-entrypoint`，设置 `@@ENV@@`。
-   - 遵守 Kibotos 规则（**Template 不能以 `root` 运行**）：若 profile 指定了非 root `user` 则切换该用户，否则创建普通用户 `calltable`（带 home 与 `/bin/bash`）并 `USER calltable`。`user` 写 `root` / `0` 时直接拒绝。
+   - 遵守 Kibotos 规则（**Template 不能以 `root` 运行**）：若 profile 指定了非 root `user` 则切换该用户，否则创建普通用户 `calltable`（带 home 与 `/bin/bash`）并 `USER calltable`。`user` 只接受普通账号名，`root` 和数字 uid 都拒绝。
 
 Pack 的 `bin` 在 `PATH` 中排在 Template 自带工具之后，入口因此按自身所在目录找 `tailscale` / `tailscaled`，不依赖 `PATH`。
 
@@ -379,7 +380,7 @@ Pack 的 `bin` 在 `PATH` 中排在 Template 自带工具之后，入口因此�
 |---|---|
 | `ct kibotos status` | 调 `GET /api/providers?provider=kibotos`，输出每台 Kibotos 主机的 zone、本月估算花费/预算、冷却状态与活跃 Workspace 列表 |
 | `ct kibotos pack [--host H] [--mount calltable-exec] [--display-name ...] [--pack-id pck_...] [--tag latest] [--context DIR] [--apply]` | 生成通用执行器 Pack 上下文并打印/执行 `kibo pack build <dir> --display-name ... --tag ... --no-input --json`（指定 `--pack-id` 时用 `kibo pack revision build <id> <dir> --tag ... --no-input --json`） |
-| `ct kibotos template --project P [--host H] [--template-id tpl_...] [--display-name ...] [--tag latest] [--context DIR] [--apply]` | 按项目 profile 的 `kibotos` 段生成自包含 Template 上下文并打印/执行 `kibo template build`（指定 `--template-id` 时用 `kibo template revision build`） |
+| `ct kibotos template --project P [--host H] [--template-id tpl_...] [--display-name ...] [--tag latest] [--context DIR] [--apply]` | 按项目 profile 的 `kibotos` 段生成自包含 Template 上下文并打印/执行 `kibo template build`（指定 `--template-id` 时用 `kibo template revision build`）；新建时主机配了 `zone` 就加 `--zone` |
 
 ---
 

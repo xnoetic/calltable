@@ -44,8 +44,9 @@ The hub advertises what it supports in `GET /api/health`:
   "ok": true,
   "version": "0.3.0",
   "capabilities": ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                    "idempotency", "queue_hold", "base_check", "job_context",
-                    "supersede", "capture_diff"],
+                    "idempotency", "queue_hold", "exec_attach", "cloudrun",
+                    "providers", "base_check", "job_context", "supersede",
+                    "capture_diff", "kibotos"],
   "webhooks": {"enabled": true, "signature_version": "v1"}
 }
 ```
@@ -517,7 +518,7 @@ Exit codes of `ct wait`:
 Event types: `job.queued`, `job.started`, `job.requeued`, `job.finished`.
 Webhooks are sent for `job.started` and `job.finished` (that is "your table is
 ready" and "the meal is over"). `job.requeued` means a reserved job went back
-to `queued` before any executor attached (a Cloud Run overflow that failed to
+to `queued` before any executor attached (an on-demand overflow that failed to
 start); it is sent as a webhook only to URLs that already received
 `job.started`, and that job's `job.started` is delivered again when it really
 starts. Consumers should ignore event types they do not know. Both the SSE
@@ -707,9 +708,10 @@ cleanup deadline, like a failed job reported by an executor; on start the hub
 gives older terminal jobs without a deadline one computed from their finish
 time.
 
-### Provider hosts: `POST /api/exec/jobs/<id>/attach` (Cloud Run)
+### Provider hosts: `POST /api/exec/jobs/<id>/attach`
 
-Hosts with `provider: "cloudrun"` have no long-running executor. The hub
+Hosts with a `provider` (`"cloudrun"` or `"kibotos"`) have no long-running
+executor. The hub
 reserves a queued job for such a host (status `running`, `worker` =
 `pending:<random>`), then starts a one-shot executor with the job id. That
 executor sends `{"host": "<host>", "worker": "<worker id>"}` to
@@ -718,9 +720,41 @@ executor sends `{"host": "<host>", "worker": "<worker id>"}` to
 host and is still reserved (or already attached by the same worker).
 `POST /api/exec/claim` returns `204` for provider hosts. Heartbeats from a
 provider host only reconcile jobs owned by the reporting worker, because
-several executions share one host name. `GET /api/cloudrun` reports each
-provider host's month-to-date spend estimate and active executions. Health
-advertises the `exec_attach` and `cloudrun` capabilities.
+several executions share one host name. Health advertises `exec_attach`,
+`providers`, and one capability per supported provider (`cloudrun`, `kibotos`).
+
+**`GET /api/providers`** (`providers` capability) returns
+`{"hosts": {"<host>": {...}}}` for every on-demand host, or for one provider with
+`?provider=<name>`; an unknown provider gives an empty object. Each host has
+`provider`, `display_name`, `enabled`, `status` (`ready`, `cooling_down`,
+`over_budget` or `disabled`), `month_start`, `month_spend_usd`,
+`monthly_budget_usd` (`null` when there is no cap), `over_budget`,
+`on_budget_exceeded`, `active_executions`, `executions`, `launch_cooldown`,
+`cooling_down`, `cooldown_until` and `cooldown_reason`, plus members specific to
+the provider (Kibotos: `zone`, `api_url`, `template`). Secrets are never included.
+A host whose provider settings are invalid is left out; the hub logs the reason
+when it starts.
+
+An entry of `executions` is one cloud instance. `execution` is its name at the
+provider, or empty until the provider has returned one. Besides the states of an
+execution that is starting or running, two `state` values matter to a reader:
+
+* `creating`: the instance exists and is billed, but its executor has not been
+  confirmed to be running.
+* `cleanup`: the job is settled, but the provider has not confirmed that the
+  instance is gone. It still counts towards the spend estimate, and the hub
+  keeps retrying the deletion, also after a restart.
+
+`GET /api/cloudrun` is the 0.3 form of the same summary for Cloud Run hosts only.
+It keeps its members and will not gain other providers.
+
+In `GET /api/hosts` and `GET /api/state`, an on-demand host has `on_demand: true`,
+`provider`, `provider_display` (a name for people) and `provider_state`, with
+`month_spend_usd`, `monthly_budget_usd`, `on_budget_exceeded`, `cooldown_until`
+and `cooldown_reason`. The host's own `status` holds the same value as `status`
+above, and `online` is true only when it is `ready`. Cloud Run hosts also keep
+the older `cloudrun` member with the same content. New clients should read
+`provider_state`.
 
 ## 11. Reference: existing 0.2 API
 

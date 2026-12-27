@@ -129,8 +129,9 @@ class PnpmAndPytestRuleTests(unittest.TestCase):
         self.assertEqual(sorted(p.stem for p in
                                 (REPO / "profiles" / "examples").glob("*.json")),
                          ["dotnet@runner-a", "pnpm@runner-a", "pytest@runner-a",
-                          "webapp@cloudrun"])
+                          "webapp@cloudrun", "webapp@kibotos"])
         self.assertIn("webapp@cloudrun", readme)
+        self.assertIn("webapp@kibotos", readme)
         self.assertEqual(PROFILES["webapp@cloudrun"].cloudrun["base_image"],
                          "mcr.microsoft.com/dotnet/sdk:10.0")
 

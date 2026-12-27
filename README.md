@@ -36,8 +36,10 @@ artifacts when the job is called.
   the command in an isolated process tree, streams logs and samples.
 * **Cloud Run hosts**: optional on-demand executors. A host can be backed by
   Google Cloud Run jobs, so nothing runs or bills while the queue is empty.
+* **Kibotos hosts**: the same idea on [Kibotos](https://docs.kibo.to) microVMs,
+  one workspace per job.
 * **CLI**: `ct run / ls / show / logs / cancel / wait / hosts / drain / seed /
-  doctor / setup / self-update / cloudrun`.
+  doctor / setup / self-update / cloudrun / kibotos`.
 
 Only the Python 3.12+ standard library, SQLite and the `git` CLI are required.
 
@@ -62,6 +64,7 @@ Only the Python 3.12+ standard library, SQLite and the `git` CLI are required.
 * [How it works](#how-it-works)
 * [Quick start](#quick-start)
 * [Cloud Run hosts (on-demand executors)](#cloud-run-hosts-on-demand-executors)
+* [Kibotos hosts (on-demand microVMs)](#kibotos-hosts-on-demand-microvms)
 * [CLI](#cli)
 * [For AI agents](#for-ai-agents)
 * [Configuration](#configuration)
@@ -182,9 +185,10 @@ green result actually validated. calltable turns those into deterministic facts:
   ingests it into a bare mirror, the executor downloads it. `ct seed` can
   pre-fill a mirror from a local checkout on slow links.
 * **Two kinds of host.** A static host has a long-running executor that claims
-  jobs. A provider host (`"provider": "cloudrun"`) has none: the hub reserves
-  the job and starts a container for it. See
-  [Cloud Run hosts](#cloud-run-hosts-on-demand-executors).
+  jobs. A provider host (`"provider": "cloudrun"` or `"kibotos"`) has none: the
+  hub reserves the job and starts a container or microVM for it. See
+  [Cloud Run hosts](#cloud-run-hosts-on-demand-executors) and
+  [Kibotos hosts](#kibotos-hosts-on-demand-microvms).
 * **Optional Tailscale.** Nothing in the code requires Tailscale: point the hub
   at any address and use HTTP/HTTPS with a bearer token. Tailscale is simply a
   convenient private network for the same setup (see `ct doctor`).
@@ -232,8 +236,9 @@ cp config.example.json config.exec.json   # set exec_host, hub_url, token, runs_
 python -m calltable exec --config config.exec.json
 ```
 
-No spare machine? Skip the executor and let the hub start containers on demand:
-see [Cloud Run hosts](#cloud-run-hosts-on-demand-executors).
+No spare machine? Skip the executor and let the hub start containers or microVMs
+on demand: see [Cloud Run hosts](#cloud-run-hosts-on-demand-executors) and
+[Kibotos hosts](#kibotos-hosts-on-demand-microvms).
 
 Deployment helpers live in `deploy/` (`systemd` units and slices, a
 drain-then-restart script, a Windows logon task for interactive desktop tests, a
@@ -564,6 +569,160 @@ All keys live under `hosts.<name>.cloudrun`. Only `project` is required.
 | `enabled` | `true` | `false` stops launching new executions |
 | `gcloud` | found on `PATH` | path of the `gcloud` binary on the hub machine |
 
+## Kibotos hosts (on-demand microVMs)
+
+A host with `"provider": "kibotos"` runs every job in a
+[Kibotos](https://docs.kibo.to) workspace of its own, a microVM. The hub creates
+the workspace, starts the executor in it, and deletes it when the job is over.
+Scheduling, slots, budgets, cooldown and [overflow
+groups](#overflow-groups-cloud-run-as-the-last-resort) work as on a Cloud Run
+host; read "Kibotos host" for "Cloud Run host" and `<project>@kibotos` for the
+profile there. A job keeps at most one on-demand host, whichever provider it uses.
+
+This provider has been tested against fakes only (see [Tests](#tests)), not yet
+with a real Kibotos account. Try it with one small job and a low budget first.
+
+### Set up a Kibotos host
+
+The hub machine needs `curl` with HTTP/2 support. The Kibotos CLI (`kibo`) is only
+used by the two build commands below, with its own login.
+
+**1. Add the host** (see `config.example.json`) and set the variables it names in
+the environment of the hub process:
+
+```json
+"kibotos": {
+  "slots": {"heavy": 2, "light": 4},
+  "provider": "kibotos",
+  "kibotos": {
+    "api_key_env": "KIBOTOS_API_KEY",
+    "zone": "nrt-1",
+    "template": "kibotos-coding",
+    "exec_pack": "pck_REPLACE_ME",
+    "hub_url": "http://100.64.0.10:8091",
+    "tailscale_authkey_env": "CALLTABLE_KIBOTOS_TS_AUTHKEY"
+  }
+}
+```
+
+The API key needs `workspaces:read` and `workspaces:write`.
+
+**2. Put the executor into the workspace.** There are two ways:
+
+* **Pack mode**, the quickest start. One pack with the executor and Tailscale is
+  shared by all projects and mounted read-only next to any template that has
+  `git` and Python 3.12+. Build it once and set the returned id as `exec_pack`:
+
+  ```bash
+  ct kibotos pack            # write the build context, print the command (dry run)
+  ct kibotos pack --apply
+  ct kibotos pack --pack-id pck_... --apply   # later: a new revision after an upgrade
+  ```
+
+* **Self-contained template**, for a project with its own toolchain. It is built
+  from `base_image`, `install`, `env` and `user` in the project's `kibotos`
+  profile block (see `profiles/examples/webapp@kibotos.json`):
+
+  ```bash
+  ct kibotos template --project webapp            # dry run
+  ct kibotos template --project webapp --apply
+  ct kibotos template --project webapp --template-id tpl_... --apply   # new revision
+  ```
+
+  Then set `kibotos.template` in the profile to the returned `tpl_...` id and
+  `"use_exec_pack": false`. Kibotos does not run templates as root, so the
+  executor uses the account `user`, by default `calltable`.
+
+Builds run on Kibotos and cost money, hence the explicit `--apply`. Rebuild the
+pack or template after upgrading calltable.
+
+**3. Run something:**
+
+```bash
+ct run --project webapp --host kibotos --wait -- npm test
+ct kibotos status     # month-to-date estimate, budget, active workspaces
+```
+
+### Reaching the hub from a workspace
+
+* **Userspace Tailscale**: set `tailscale_authkey_env` and use the hub's tailnet
+  address as `hub_url`. Only the executor's hub traffic takes the tailnet. Use a
+  reusable, ephemeral, pre-approved, tagged key.
+* **Without Tailscale**: use a `hub_url` the workspace can reach, such as an HTTPS
+  reverse proxy, or route the traffic through a Kibotos egress. `network` on the
+  host or in the profile is passed to Kibotos as the workspace's network policy.
+
+### Cost and cleanup
+
+A workspace is billed from its creation, and its disk even while it is stopped, so
+the hub deletes it on every path: job done, cancelled, superseded, failed launch,
+hub restart. A deletion that fails is retried until Kibotos confirms it, and the
+workspace keeps counting towards the budget meanwhile. As a second line of defence
+each workspace is created with a timeout after which Kibotos deletes it itself.
+
+The estimate uses the [list prices of `nrt-1`](https://kibo.to/pricing): $0.0010
+per vCPU-hour, $0.0008 per GiB-hour of memory, and $0.04 per GiB-month of disk
+beyond the first 10 GiB. A `light` job with the default resources comes to about
+$0.005 per hour. The estimate is not a bill; watch the real usage as well.
+
+`/tmp` in a workspace is a memory-backed filesystem. Checkouts therefore go to the
+home directory of the account the executor runs as; set `CALLTABLE_WORK_DIR` in
+the template to use another directory.
+
+### Security notes
+
+* Anyone whose API key has `workspaces:read` in the same Kibotos organization can
+  read every file in a workspace, including root's: the checked-out code, build
+  output, and whatever the job writes. Use a separate organization for calltable
+  or keep such keys scarce.
+* The hub sends its token (or `hub_token`), the Tailscale key and a git token to
+  the workspace as environment variables of the executor. They are not written to
+  the hub's log, its database or command lines, and are removed from the job's
+  environment. The job still runs as the same account as the executor, so treat
+  code you run there as able to reach them.
+* `kibotos.git` relays code through a git remote like
+  [`cloudrun.git`](#fetching-code-through-github-cloudrungit), with `token_env`
+  (a variable of the hub process) instead of `token_secret`. Repositories that are
+  public, or whose visibility cannot be confirmed, are not used as a relay; the
+  code then comes from the hub.
+
+### Kibotos settings reference
+
+All keys live under `hosts.<name>.kibotos`. `hub_url` is required unless the hub
+has a `public_url`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `api_url` | `https://api.kibo.to` | Kibotos API; `https://` only |
+| `api_key`, `api_key_env` | none, `KIBOTOS_API_KEY` | API key, or the variable that holds it |
+| `zone` | organization default | zone for new workspaces |
+| `template` | none | template for projects whose profile names none: an id, or `{"id", "tag"}` / `{"id", "revision"}` |
+| `exec_pack` | none | executor pack, same forms; a workspace takes at most 4 packs in total |
+| `entrypoint` | `calltable-kibotos-entrypoint` | command that starts the executor |
+| `user` | the template's account | account the executor runs as |
+| `hub_url` | the hub's `public_url` | URL the workspace uses to reach the hub |
+| `hub_token` | the hub's `token` | token the executor uses |
+| `tailscale_authkey`, `tailscale_authkey_env` | none | Tailscale auth key; without one Tailscale is not started |
+| `git_token`, `git_token_env` | none | read token for `kibotos.git` when the profile names none |
+| `network` | none | network policy object for the workspace |
+| `resources` | `light` 2 vCPU / 4Gi / 10Gi, `heavy` 8 vCPU / 16Gi / 20Gi | per-slot `cpu` (whole vCPUs), `memory` and `disk` |
+| `monthly_budget_usd` | `120` | estimated-spend cap for the UTC month; `null` for none |
+| `on_budget_exceeded` | `queue` | `queue` keeps jobs waiting, `fail` fails them |
+| `cpu_price`, `memory_price`, `disk_price` | `nrt-1` list prices | USD per vCPU-second, GiB-second of memory, GiB-second of disk |
+| `free_disk_gib`, `min_billed_seconds` | `10`, `1` | disk that is not billed, shortest billed time |
+| `max_task_timeout`, `timeout_grace` | `3h`, `5m` | workspace timeout cap and the grace added to the job timeout |
+| `ready_timeout`, `process_start_timeout` | `3m`, `30s` | how long to wait for the workspace, and for the executor process |
+| `attach_timeout`, `heartbeat_timeout` | `15m`, `15m` | when an unattached or silent workspace is deleted |
+| `cleanup_grace` | `10s` | delay between the end of a job and the deletion |
+| `launch_cooldown` | `5m` | pause in new reservations after a group job was put back; `0` disables |
+| `reconcile_interval` | `30s` | how often workspaces are reconciled |
+| `enabled` | `true` | `false` stops creating workspaces |
+| `curl`, `kibo` | found on `PATH` | paths of the two programs |
+
+In a profile, the `kibotos` block takes `template`, `packs` (a list, added after
+`exec_pack`), `use_exec_pack`, `user`, `network` and `git` for running jobs, and
+`base_image`, `install`, `env` and `user` for `ct kibotos template`.
+
 ## CLI
 
 ```
@@ -596,6 +755,7 @@ ct seed --project P --from <checkout> [--mirror-root DIR]
 ct doctor [--json] | ct setup | ct self-update | ct dashboard
 ct config show [--json]   (config file in use, hub, token present?, machines)
 ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply)
+ct kibotos status | pack | template --project P   (--apply)
 ```
 
 ### Receipt, queue position and ETA (0.3)
@@ -767,6 +927,7 @@ complete starting point). Keys include:
 | `hub_extra_binds` | extra addresses to listen on with the same port, e.g. the interface the [LazyCat dashboard app](deploy/lazycat/README.md) proxies to; auth is unchanged |
 | `hosts` | `{name: {slots: {heavy: n, light: m}, labels: [...], note}}` |
 | `hosts.<name>.provider`, `hosts.<name>.cloudrun` | `"cloudrun"` makes the host on-demand; see [settings reference](#settings-reference) |
+| `hosts.<name>.kibotos` | settings of a `"provider": "kibotos"` host; see [Kibotos settings reference](#kibotos-settings-reference) |
 | `groups` | `{group: [host, ...]}`, order is priority |
 | `exec_host`, `runs_root`, `mirror_root` | executor identity and storage |
 | `profiles_dir` | where `*.json` profiles are loaded from |
@@ -865,7 +1026,7 @@ sets defaults the agent should not have to repeat:
 `rules` are evaluated in order; the first `match` (a regex over the
 `shlex.join`ed command) wins. A missing `locks` key inherits the profile locks,
 `"locks": []` means "no locks for this rule". Explicit CLI flags always win.
-Ready-to-copy examples for .NET, pnpm, pytest and a Cloud Run host live in
+Ready-to-copy examples for .NET, pnpm, pytest, Cloud Run and Kibotos live in
 `profiles/examples/`; they are **not loaded automatically**. Copy the file you
 need to the top level of your profile directory (or next to the hub config) and
 edit project/host paths:
@@ -891,7 +1052,8 @@ are collected, while `**/*.whl` does not descend into `dist`. When no file
 matches, the job log ends with a `[calltable] artifacts: no files matched …`
 line; the job's status and exit code are not affected. A
 profile for a Cloud Run host adds a `cloudrun` block that describes the
-project's image; see [Set it up](#set-it-up).
+project's image; see [Set it up](#set-it-up). A profile for a Kibotos host has a
+`kibotos` block; see [Set up a Kibotos host](#set-up-a-kibotos-host).
 
 ## Repository declaration (`.calltable.json`)
 
@@ -931,7 +1093,7 @@ ct run --dry-run verify        # every effective value and where it came from
 * `artifacts`: at most 100 patterns, each at most 256 characters with at most 4
   wildcard runs (a run is consecutive `*`).
 * Host-specific fields (`env_files`, `env`, `setup`, `memory_max`,
-  `cpu_weight`, `slice`, `cloudrun`, `unsupported`) stay in the hub profile and
+  `cpu_weight`, `slice`, `cloudrun`, `kibotos`, `unsupported`) stay in the hub profile and
   are rejected in the declaration with the reason. Unknown fields and malformed
   values fail before anything is submitted, naming the field.
 * Without the file nothing changes.
@@ -964,7 +1126,9 @@ ETA, long polling, the SSE event log and its resume path, webhook signing,
 retries and persistence, idempotency, queue-hold reaping, schema migration from
 a 0.2 database, and 0.2-compatibility fallbacks. The Cloud Run provider is
 tested with a fake Cloud Run API and a fake `gcloud`, including an end-to-end
-run through the real container entrypoint; no cloud resources are touched.
+run through the real container entrypoint; no cloud resources are touched. The
+Kibotos provider is tested the same way with a local fake of its API and a fake
+`curl`, through the real entrypoint in both the pack and the template layout.
 
 This repository does not use GitHub Actions. The full suite is verified through
 calltable itself: `python bin/ci-local` snapshots the worktree and submits the

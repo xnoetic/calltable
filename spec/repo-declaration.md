@@ -58,6 +58,7 @@ fields are rejected with an explanation, and the file is not used:
 | `memory_max` (top level and in rules) | host resource policy |
 | `cpu_weight`, `slice` | host resource policy / systemd slice on the host |
 | `cloudrun` | the Cloud Run image belongs to the provider host |
+| `kibotos` | the Kibotos template and packs belong to the provider host |
 | `unsupported`, `note` | marking a project unsupported on a host is a hub decision |
 | `name` | the hub profile key `<project>@<host>`; use `project` / `host` |
 
