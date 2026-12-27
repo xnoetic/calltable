@@ -388,6 +388,19 @@ def _resume_threads(pid: int) -> None:  # pragma: no cover - 仅退路
         kernel32.CloseHandle(snapshot)
 
 
+def command_line(pid: int) -> str | None:
+    """进程的命令行；已退出、没权限或查询失败时 None。"""
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\")"
+             ".CommandLine"],
+            capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (completed.stdout or "").strip() or None
+
+
 def kill_tree(pid: int) -> None:
     subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
                    capture_output=True, timeout=20)

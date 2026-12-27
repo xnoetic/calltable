@@ -118,6 +118,23 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def command_line(pid: int) -> str | None:
+    """进程的命令行；已退出或 ``ps`` 拿不到时 None。
+
+    ``-ww``：不按终端宽度截断，job id 在一长串路径后面。
+    """
+    try:
+        completed = subprocess.run(
+            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=PS_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return (completed.stdout or "").strip() or None
+
+
 def kill_tree(pid: int) -> None:
     from .proc_tree import SIGKILL
     try:

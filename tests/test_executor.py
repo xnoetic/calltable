@@ -126,7 +126,8 @@ class ExecutorTests(unittest.TestCase):
         run_dir.mkdir(parents=True)
         (run_dir / ".running").write_text("previous-worker", encoding="utf-8")
         (run_dir / ".pid").write_text("999999", encoding="utf-8")
-        with mock.patch.object(self.exec, "_pid_matches", return_value=True),                 mock.patch.object(self.exec, "_kill_tree") as kill,                 mock.patch.object(self.exec, "_schedule_cleanup"):
+        with mock.patch.object(executor_module.proc, "kill_leftover") as kill, \
+                mock.patch.object(self.exec, "_schedule_cleanup"):
             self.exec._reclaim_orphans()
         kill.assert_called_once_with(999999, "job-orphan")
         self.assertIn("/api/exec/jobs/job-orphan/finish", [p for p, _ in self.client.posts])
@@ -1079,8 +1080,7 @@ class DiskAndJanitorTests(unittest.TestCase):
             link.symlink_to(outside, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"cannot create a directory symlink here: {exc}")
-        with mock.patch.object(self.exec, "_pid_matches", return_value=True), \
-                mock.patch.object(self.exec, "_kill_tree") as kill, \
+        with mock.patch.object(executor_module.proc, "kill_leftover") as kill, \
                 contextlib.redirect_stderr(io.StringIO()):
             self.exec._reclaim_orphans()
             self.exec.janitor()
@@ -1611,8 +1611,7 @@ class PendingDurabilityTests(unittest.TestCase):
         (run_dir / ".pid").write_text("999999", encoding="utf-8")
         self.exec._persist_pending("job-orphan",
                                    {"status": "succeeded", "exit_code": 0})
-        with mock.patch.object(self.exec, "_pid_matches", return_value=True), \
-                mock.patch.object(self.exec, "_kill_tree") as kill, \
+        with mock.patch.object(executor_module.proc, "kill_leftover") as kill, \
                 mock.patch.object(self.exec, "_schedule_cleanup") as cleanup:
             self.exec._reclaim_orphans()
         kill.assert_called_once_with(999999, "job-orphan")

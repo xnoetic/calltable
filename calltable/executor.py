@@ -29,7 +29,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -277,6 +276,16 @@ class Aborted(Exception):
         self.status = status
 
 
+def _make_private(path: Path) -> None:
+    """任务目录只留给本用户（0700）。Windows 不管；改不了就算了，不影响任务。"""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 class Executor:
     def __init__(self, config: Config, *, once: bool = False,
                  client: HubClient | None = None, job_id: str | None = None):
@@ -293,33 +302,7 @@ class Executor:
         self.runs_root = config.runs_root
         self.mirror_root = config.mirror_root
         self.pending_dir = config.data_dir / "pending"
-        if os.name != "nt":
-            # 执行器创建的所有目录/文件（含 git clone 的检出）都必须是
-            # owner-only；LocalStorage 拒绝组可写的目录链。进程级 umask 比
-            # 事后递归 chmod 便宜得多。
-            os.umask(0o077)
-        self.runs_root.mkdir(parents=True, exist_ok=True)
-        self.mirror_root.mkdir(parents=True, exist_ok=True)
-        self.pending_dir.mkdir(parents=True, exist_ok=True)
-        # 任务临时目录会被 LocalStorage 的 owner-only 检查拒绝，如果祖先目录
-        # 组可写（某些发行版默认 umask 0002）。启动时把 runs 目录链收紧。
-        self._tighten_private_dirs()
 
-    @staticmethod
-    def _tighten_private_dirs_for(path: Path) -> None:
-        if os.name == "nt":
-            return
-        for target, mode in ((path, 0o700), (path.parent, 0o755)):
-            try:
-                if target.exists():
-                    current = target.stat().st_mode & 0o777
-                    if current & 0o022:
-                        os.chmod(target, mode)
-            except OSError:
-                pass
-
-    def _tighten_private_dirs(self) -> None:
-        self._tighten_private_dirs_for(self.runs_root)
         self._stop = threading.Event()
         self._lock = threading.RLock()
         self._active: dict[str, threading.Thread] = {}
@@ -358,7 +341,35 @@ class Executor:
         #: 删不动的 run 目录：名字 → (下次可以再试的时刻, 当前退避秒数)。
         self._disk_stuck: dict[str, tuple[float, float]] = {}
 
+        if os.name != "nt":
+            # 执行器创建的所有目录/文件（含 git clone 的检出）都必须是
+            # owner-only；LocalStorage 拒绝组可写的目录链。进程级 umask 比
+            # 事后递归 chmod 便宜得多。
+            os.umask(0o077)
+        self.runs_root.mkdir(parents=True, exist_ok=True)
+        self.mirror_root.mkdir(parents=True, exist_ok=True)
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        # 任务临时目录会被 LocalStorage 的 owner-only 检查拒绝，如果祖先目录
+        # 组可写（某些发行版默认 umask 0002）。启动时把 runs 目录链收紧。
+        self._tighten_private_dirs()
         self.use_systemd, self.systemd_reason = self._decide_systemd()
+
+    @staticmethod
+    def _tighten_private_dirs_for(path: Path) -> None:
+        if os.name == "nt":
+            return
+        for target, mode in ((path, 0o700), (path.parent, 0o755)):
+            try:
+                if target.exists():
+                    current = target.stat().st_mode & 0o777
+                    if current & 0o022:
+                        os.chmod(target, mode)
+            except OSError:
+                pass
+
+    def _tighten_private_dirs(self) -> None:
+        """只改目录权限，不碰运行状态；重复调用无副作用。"""
+        self._tighten_private_dirs_for(self.runs_root)
 
     # ------------------------------------------------------------ 启动
     def _decide_systemd(self) -> tuple[bool, str]:
@@ -729,8 +740,9 @@ class Executor:
                 pid_text = (entry / ".pid").read_text(encoding="utf-8").strip()
             except OSError:
                 pass
-            if pid_text.isdigit() and self._pid_matches(int(pid_text), job_id):
-                self._kill_tree(int(pid_text), job_id)
+            # PID 可能已经被系统分给别的进程：由平台层核实归属之后才杀。
+            proc.kill_leftover(int(pid_text) if pid_text.isdigit() else None,
+                               job_id)
             pending = self._pending_result(job_id)
             if pending is None:
                 try:
@@ -749,38 +761,6 @@ class Executor:
                 marker.unlink()
             except OSError:
                 pass
-
-    def _pid_matches(self, pid: int, job_id: str) -> bool:
-        """PID 可能被系统复用；只杀命令行里确实属于该任务的进程。"""
-        try:
-            if os.name == "nt":
-                out = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command",
-                     f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\")"
-                     ".CommandLine"],
-                    capture_output=True, text=True, timeout=20)
-                return job_id in (out.stdout or "")
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            return job_id in raw.replace(b"\0", b" ").decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    def _kill_tree(self, pid: int, job_id: str) -> None:
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                               capture_output=True, timeout=30)
-            else:
-                from .proc_linux import unit_name
-                subprocess.run(["systemctl", "--user", "stop",
-                                unit_name(job_id) + ".scope"],
-                               capture_output=True, timeout=30)
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (OSError, ProcessLookupError):
-                    pass
-        except (OSError, subprocess.SubprocessError):
-            pass
 
     def _run_once(self) -> None:
         # 幂等：``run()`` 已经做过一次，直接调 ``_run_once``（测试、嵌入）时补上。
@@ -815,20 +795,12 @@ class Executor:
         work = run_dir / "work"
         tmp = run_dir / "tmp"
         run_dir.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            try:
-                os.chmod(run_dir, 0o700)
-            except OSError:
-                pass
+        _make_private(run_dir)
         (run_dir / ".running").write_text(self.worker_id, encoding="utf-8")
         work.mkdir(parents=True, exist_ok=True)
         tmp.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            for private in (work, tmp):
-                try:
-                    os.chmod(private, 0o700)
-                except OSError:
-                    pass
+        _make_private(work)
+        _make_private(tmp)
         profile = job.get("profile_data") or {}
         timeout = int(job["timeout"]) if job.get("timeout") is not None else 3600
         deadline = time.time() + timeout
@@ -887,12 +859,8 @@ class Executor:
                     gitops.ingest_bundle(mirror, bundle)
                 bundle.unlink(missing_ok=True)
             gitops.clone_shared(mirror, work, sha)
-            if os.name != "nt":
-                # clone_shared 会重建 work，权限需要在 clone 之后再收紧一次。
-                try:
-                    os.chmod(work, 0o700)
-                except OSError:
-                    pass
+            # clone_shared 会重建 work，权限需要在 clone 之后再收紧一次。
+            _make_private(work)
             self._checkpoint(job_id, deadline, "checkout")
             if base_ref_sha and job.get("base_ref"):
                 gitops.set_base_ref(work, job["base_ref"], base_ref_sha)

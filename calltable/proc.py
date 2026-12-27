@@ -9,6 +9,7 @@ Windows：Job Object（``KILL_ON_JOB_CLOSE`` + 进程树终止），采样走
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 from .proc_types import Sample, TreeProcess  # noqa: F401  (对外统一从这里取)
@@ -17,7 +18,7 @@ from .proc_types import Sample, TreeProcess  # noqa: F401  (对外统一从这�
 # ctypes/WinDLL，否则客户端在 macOS 上连 CLI 都起不来。
 
 __all__ = ["Sample", "TreeProcess", "enabled_systemd", "spawn",
-           "kill_pid_tree", "pid_alive"]
+           "kill_leftover", "kill_pid_tree", "pid_alive"]
 
 
 def _linux():
@@ -80,3 +81,33 @@ def pid_alive(pid: int) -> bool:
     if os.name == "nt":
         return _windows().pid_alive(pid)
     return _direct().pid_alive(pid)
+
+
+def kill_leftover(pid: int | None, job_id: str) -> bool:
+    """杀掉上一个执行器实例留下的任务进程；返回有没有按 ``pid`` 杀到。
+
+    ``pid`` 是当时记下来的，现在可能已经是别的进程：只有命令行里带着这个
+    ``job_id`` 的才算（任务的启动脚本在 ``runs/<job_id>/`` 下）。进程已退出、
+    命令行读不到时都不动。systemd scope 的名字由 job id 得来，不靠 PID，所以
+    Linux 上总会停一次，主进程先退出、后代还在的情况也收得掉。
+
+    不往外抛：执行器启动时逐个清理，一个失败不能挡住后面的。
+    """
+    platform = _windows() if os.name == "nt" else _direct()
+    try:
+        stop_scope = getattr(platform, "stop_scope", None)
+        if stop_scope is not None:
+            stop_scope(job_id)
+        # 停 scope 可能等上一阵，归属在它之后、动手之前才核实。
+        if pid is None or pid <= 1 or not job_id:
+            return False
+        if job_id not in (platform.command_line(pid) or ""):
+            return False
+        if os.name != "nt" and os.getpgid(pid) != pid:
+            # 任务主进程一定是自己那个进程组的组长（start_new_session）；不是
+            # 就不是我们拉起的那个，按组杀会伤到别人。
+            return False
+        platform.kill_tree(pid)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False

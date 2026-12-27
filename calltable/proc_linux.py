@@ -260,6 +260,25 @@ def pid_alive(pid: int) -> bool:
     return _alive(pid)
 
 
+def command_line(pid: int) -> str | None:
+    """进程的命令行；已退出（含僵尸）或读不到时 None。"""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip() or None
+
+
+def stop_scope(job_id: str) -> None:
+    """停掉这个任务的 systemd scope；没有 systemd 或没有这个 scope 时什么都不做。"""
+    try:
+        _systemd_run(["systemctl", "--user", "stop", unit_name(job_id) + ".scope"],
+                     timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def kill_tree(pid: int) -> None:
     try:
         os.killpg(pid, SIGKILL)
