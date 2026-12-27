@@ -398,6 +398,8 @@ def command_line(pid: int) -> str | None:
             capture_output=True, text=True, errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
+    if completed.returncode != 0:
+        return None
     return (completed.stdout or "").strip() or None
 
 

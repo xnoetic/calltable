@@ -137,6 +137,15 @@ class KillLeftoverPosixTests(unittest.TestCase):
                 proc_linux.unit_name(JOB) + ".scope"]
         self.assertEqual(order, [stop, 4242, stop])
 
+    def test_empty_job_id_does_not_stop_a_scope(self):
+        with self.on(proc_linux), \
+                mock.patch.object(proc_linux, "command_line") as cmdline, \
+                mock.patch.object(proc_linux, "kill_tree") as kill:
+            self.assertFalse(proc.kill_leftover(4242, ""))
+        self.systemctl.assert_not_called()
+        cmdline.assert_not_called()
+        kill.assert_not_called()
+
     def test_a_stuck_systemctl_does_not_block_the_kill(self):
         self.systemctl.side_effect = subprocess.TimeoutExpired("systemctl", 30)
         with self.on(proc_linux), \

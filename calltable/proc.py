@@ -94,12 +94,14 @@ def kill_leftover(pid: int | None, job_id: str) -> bool:
     不往外抛：执行器启动时逐个清理，一个失败不能挡住后面的。
     """
     platform = _windows() if os.name == "nt" else _direct()
+    if not job_id:
+        return False
     try:
         stop_scope = getattr(platform, "stop_scope", None)
         if stop_scope is not None:
             stop_scope(job_id)
         # 停 scope 可能等上一阵，归属在它之后、动手之前才核实。
-        if pid is None or pid <= 1 or not job_id:
+        if pid is None or pid <= 1:
             return False
         if job_id not in (platform.command_line(pid) or ""):
             return False
