@@ -223,7 +223,7 @@ class EphemeralProvisioner(GitRelayManager):
                 self.settings[name] = driver.parse_settings(
                     name, spec.provider_config, hub_url=hub.config.public_url)
             except ValueError as exc:
-                hub._warn(f"{self.provider_name} host {name} disabled: {exc}")
+                hub.warn(f"{self.provider_name} host {name} disabled: {exc}")
 
     def _log(self, message: str) -> None:
         print(f"[{self.log_tag}] {message}", flush=True)
@@ -331,7 +331,7 @@ class EphemeralProvisioner(GitRelayManager):
     # ---- 主循环
     def _closing(self) -> bool:
         """hub 正在关闭：这一轮不再发起新的云端调用，剩下的留给下次启动。"""
-        return self.hub._stop.is_set()
+        return self.hub.stopping
 
     def tick(self) -> None:
         with self._lock:
@@ -438,7 +438,7 @@ class EphemeralProvisioner(GitRelayManager):
             relay = self._relay_for(job) if relay_env else None
             env.update(driver.extra_launch_env(
                 settings, job, profile, relay=relay,
-                hub_token=self.hub.config.token))
+                hub_token=self.hub.config.token_value))
             execution = driver.launch(
                 settings, job, profile, env=env,
                 task_timeout=settings.task_timeout(job.get("timeout")),
@@ -455,15 +455,17 @@ class EphemeralProvisioner(GitRelayManager):
     def _launch_failed(self, host: str, settings: EphemeralSettings, job_id: str,
                        cloud_job: str, execution: str, exc: Exception) -> None:
         note = f"{self.driver.label} launch failed ({cloud_job}): {exc}"
-        if execution and self._attached(job_id):
+        if self._attached(job_id):
             # 只是没等到启动确认，执行器其实已经连上来了：当作拉起成功。
             self._log(f"{job_id}: {note}; an executor attached anyway")
-            self.store.cloud_mark_launched(job_id, execution)
+            if execution:
+                self.store.cloud_mark_launched(job_id, execution)
             return
         # 先放回队列再删实例：放回之后执行器就 attach 不上了。
         outcome = self._requeue(job_id, host, note[:1000])
-        if outcome == ALREADY_ATTACHED and execution:
-            self.store.cloud_mark_launched(job_id, execution)
+        if outcome == ALREADY_ATTACHED:
+            if execution:
+                self.store.cloud_mark_launched(job_id, execution)
             return
         unknown = not execution and self.driver.can_find \
             and getattr(exc, "maybe_created", False)
@@ -809,7 +811,7 @@ class ProviderManager:
 
     def _loop(self, provider: Provider) -> None:
         # 节奏与 janitor 相同；tick 自己有单飞锁，两轮不会重叠。
-        while not self.hub._stop.wait(self.hub.config.janitor_interval):
+        while not self.hub.wait_stop(self.hub.config.janitor_interval):
             self.tick(provider)
 
     def tick(self, provider: Provider) -> None:

@@ -187,8 +187,10 @@ class BundleErrorTests(HubCase):
 class PublicInterfaceTests(HubCase):
     def test_stopping_follows_close(self):
         self.assertFalse(self.hub.stopping)
+        self.assertFalse(self.hub.wait_stop(0.0))
         self.hub.close()
         self.assertTrue(self.hub.stopping)
+        self.assertTrue(self.hub.wait_stop(0.0))
 
     def test_warn_prints_each_message_once(self):
         log = io.StringIO()
@@ -199,9 +201,11 @@ class PublicInterfaceTests(HubCase):
                          "[hub] WARNING: one\n[hub] WARNING: two\n")
 
     def test_cloudrun_does_not_touch_private_hub_members(self):
-        source = (Path(gitops.__file__).parent / "cloudrun.py").read_text(
-            encoding="utf-8")
-        self.assertNotRegex(source, r"\bhub\._[a-z]")
+        for name in ("cloudrun.py", "provider.py"):
+            with self.subTest(name):
+                source = (Path(gitops.__file__).parent / name).read_text(
+                    encoding="utf-8")
+                self.assertNotRegex(source, r"\bhub\._[a-z]")
 
 
 class PruneKeepRefsTests(HubCase):

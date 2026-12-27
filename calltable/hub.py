@@ -288,6 +288,10 @@ class Hub:
         """hub 正在关闭（``close()`` 已经开始）：常驻循环和长连接据此收尾。"""
         return self._stop.is_set()
 
+    def wait_stop(self, timeout: float) -> bool:
+        """等 hub 关闭信号，最多等 ``timeout`` 秒；已关闭返回 True。"""
+        return self._stop.wait(timeout)
+
     def _prune_keep_refs(self) -> None:
         cutoff = now() - self.keep_ref_seconds
         for mirror in self.mirror_dir.glob("*.git"):

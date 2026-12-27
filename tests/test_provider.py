@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -345,6 +346,28 @@ class LaunchTests(ProviderTestCase):
         self.tick()
         self.assertEqual(self.store.job(job["id"])["status"], "running")
         self.assertEqual(self.driver.cancelled, [])
+
+    def test_attached_without_recorded_execution_is_not_failed(self):
+        # 建实例响应丢失（没来得及 on_created），但执行器已经连上来了：
+        # 不能把正在跑的任务标成 error，也留着记录让对账去查回实例名。
+        def fail_after_attach(settings, job, profile, *, env, task_timeout,
+                              on_created, is_closing):
+            self.store.attach_job(job["id"], "fk", "w1")
+            raise ProviderError("timeout", maybe_created=True)
+
+        job = self.submit()
+        with mock.patch.object(self.driver, "launch", side_effect=fail_after_attach):
+            self.tick()
+        self.assertEqual(self.store.job(job["id"])["status"], "running")
+        self.assertIsNone(self.row(job["id"])["ended"])
+        self.assertEqual(self.driver.cancelled, [])
+
+    def test_extra_launch_env_uses_effective_hub_token(self):
+        job = self.submit()
+        with mock.patch.dict(os.environ, {"CALLTABLE_TOKEN": "env-override"}):
+            self.tick()
+        self.assertEqual(self.driver.launches[-1]["env"]["CALLTABLE_TOKEN"],
+                         "env-override")
 
     def test_unknown_create_outcome_is_looked_up(self):
         self.driver.fail_before_create = ProviderError("timeout",
