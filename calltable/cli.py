@@ -1507,6 +1507,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .cloudrun_cli import add_parser as add_cloudrun_parser
     add_cloudrun_parser(csub, _add_cli_options)
+    from .kibotos_cli import add_parser as add_kibotos_parser
+    add_kibotos_parser(csub, _add_cli_options)
 
     dash = csub.add_parser("dashboard", help="print the dashboard URL with token")
     _add_cli_options(dash)

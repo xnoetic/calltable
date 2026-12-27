@@ -19,6 +19,7 @@ EXECUTABLE_PATHS = (
     "bin/ct",
     "bin/install.sh",
     "calltable/cloudrun_assets/entrypoint.sh",
+    "calltable/kibotos_assets/entrypoint.sh",
     "deploy/drain-restart.sh",
     "deploy/sync-remote.sh",
     "deploy/wsl/exec.sh",
