@@ -501,6 +501,47 @@ class EndToEndM1Tests(DumpLogsOnFailure, unittest.TestCase):
         finally:
             receiver.close()
 
+    # ------------------------------------------------------------ 自动顶替
+    def test_supersede_key_replaces_a_queued_ticket(self):
+        # idlehost 没有执行器：两张票都不会被领走。
+        args = ("--host", "idlehost", "--supersede-key", "e2e-queued", "--detach")
+        first = self._submit(*args, description="old")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        old_id = job_id_from(first.stdout)
+        second = self._submit(*args, description="new")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        new_id = job_id_from(second.stdout)
+        try:
+            self.assertIn(f"superseded {old_id}", second.stdout)
+            waited = self._cli("wait", old_id)
+            self.assertEqual(waited.returncode, 130, waited.stderr)
+            self.assertIn(f"superseded by {new_id}", waited.stderr)
+            self.assertIn(f"superseded by {new_id}",
+                          self._cli("show", old_id).stdout)
+            self.assertEqual(self._api(f"/api/jobs/{new_id}")["status"], "queued")
+        finally:
+            self._cancel(new_id)
+
+    def test_supersede_all_stops_the_running_job(self):
+        args = ("--supersede-key", "e2e-running", "--detach")
+        first = self._submit(*args, description="old", command=[
+            sys.executable.replace("\\", "/"), "-c",
+            "import time; print('up', flush=True); time.sleep(90)"])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        old_id = job_id_from(first.stdout)
+        try:
+            self._wait_until(lambda: "up" in self._job_log(old_id), timeout=60,
+                             message="old job to start")
+            second = self._submit(*args, "--supersede", "all", description="new")
+            self.assertEqual(second.returncode, 0, second.stderr)
+            new_id = job_id_from(second.stdout)
+            old = self._wait_status(old_id, ("cancelled",), timeout=30)
+            self.assertEqual(old["superseded_by"], new_id)
+            self.assertIn(f"superseded by {new_id}", old["error"])
+            self._wait_status(new_id, ("succeeded",))
+        finally:
+            self._cancel(old_id)
+
     # ------------------------------------------------------------ 预计时间
     def test_eta_is_reported_once_history_exists(self):
         for index in range(3):

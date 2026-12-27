@@ -580,6 +580,8 @@ ct run    snapshot the worktree and submit a job
             (the commit must contain the base ref, else rejected)
           --notify URL (repeatable, 0.3: signed job.started/finished)
           --idempotency-key KEY (0.3: retries reuse one ticket)
+          --supersede-key KEY [--supersede queued|all]
+            (cancel older jobs with the same key, project and --host)
           --hold-while-alive [--hold-timeout 180s] (0.3: cancel if the
             client stops heartbeating while queued)
           --dry-run (print every effective value and its source, submit nothing)
@@ -651,6 +653,20 @@ place. Code identity is the commit sha for a clean tree and the snapshot's tree
 hash for a dirty tree, so a retry after a network failure (same content) reuses
 the ticket while changed content gets `409` explaining the conflict. Details:
 spec §8.
+
+### Replacing outdated tickets
+
+`ct run --supersede-key <key>` cancels older unfinished jobs that were submitted
+with the same key, the same project and the same `--host` (host or group), in
+the same transaction that queues the new job. Use one key per line of work, for
+example `<branch>-<purpose>`, so that a new fix takes the place of the snapshot
+it replaces. By default only `queued` jobs are cancelled; `--supersede all` also
+stops `running` ones, including a job whose Cloud Run container is still
+starting. The receipt lists the replaced job ids. A replaced job ends as
+`cancelled` (`ct wait` exits `130`) with `superseded by <new job id>` in `error`
+and the new id in `superseded_by`. This is the opposite of
+`--idempotency-key` (same content, reuse the ticket) and both can be used
+together: a replayed submission cancels nothing. Details: spec §8.1.
 
 ### Queue-hold heartbeat (0.3)
 

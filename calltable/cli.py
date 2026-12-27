@@ -278,6 +278,7 @@ def cmd_run(config: Config, args) -> int:
             label=getattr(args, "label", ""),
             require_context=not dry_run,
         )
+        supersede_key, supersede_mode = _supersede_options(args)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -346,6 +347,8 @@ def cmd_run(config: Config, args) -> int:
             print(f"  description={meta['description']}")
         if meta["note"]:
             print(f"  note={meta['note']}")
+        if supersede_key:
+            print(f"  supersede={supersede_mode} key={supersede_key}")
         if not (meta["issue_url"] or meta["pr_url"] or meta["description"]):
             print("  note: submitting without --dry-run requires --issue <url> "
                   "and/or --pr <url>, or --description <text>")
@@ -437,6 +440,9 @@ def cmd_run(config: Config, args) -> int:
         }
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
+        if supersede_key:
+            body["supersede_key"] = supersede_key
+            body["supersede"] = supersede_mode
         if artifact_patterns is not None:
             body["artifact_patterns"] = artifact_patterns
         try:
@@ -458,6 +464,8 @@ def cmd_run(config: Config, args) -> int:
     print(("already queued " if replay else "queued ") + job["id"])
     if replay:
         print("  idempotency: replayed an existing job; no new ticket taken")
+    for old_id in job.get("superseded") or []:
+        print(f"  superseded {old_id}")
     print(f"  project={job['project']} host={job['host']} slot={job['slot']} "
           f"locks={','.join(job.get('locks_display') or job['locks']) or '-'} "
           f"timeout={human_duration(job.get('timeout'))}")
@@ -603,6 +611,21 @@ def _validated_webhooks(urls: list[str]) -> list[str]:
     return result
 
 
+def _supersede_options(args) -> tuple[str, str]:
+    """(key, 模式)；没用这个功能时两个都是空串。"""
+    raw = getattr(args, "supersede_key", None)
+    key = (raw or "").strip()
+    mode = getattr(args, "supersede", None) or ""
+    if raw is not None and not key:
+        # 多半是脚本里的变量没赋值：悄悄忽略的话旧任务不会被取消。
+        raise ValueError("--supersede-key must not be empty")
+    if not key:
+        if mode:
+            raise ValueError("--supersede requires --supersede-key")
+        return "", ""
+    return key, mode or "queued"
+
+
 def _hold_seconds(args) -> int:
     if not getattr(args, "hold_while_alive", False):
         return 0
@@ -621,6 +644,9 @@ def _warn_old_hub(args, job: dict, hold_seconds: int) -> None:
     if getattr(args, "idempotency_key", "") and not job.get("idempotency_key"):
         print("warning: hub did not echo idempotency_key (hub older than 0.3); "
               "a retry may take a second ticket", file=sys.stderr)
+    if getattr(args, "supersede_key", None) and "supersede_key" not in job:
+        print("warning: hub ignored --supersede-key (upgrade the hub); older "
+              "jobs with this key were not cancelled", file=sys.stderr)
     if hold_seconds and not job.get("hold_seconds"):
         print("warning: hub ignored --hold-while-alive (hub older than 0.3); "
               "the ticket will not expire while queued", file=sys.stderr)
@@ -907,6 +933,10 @@ def cmd_show(config: Config, args) -> int:
               f"({job.get('ahead', 0)} ahead of it for the same slot/locks)")
         for line in _estimate_lines(job):
             print(line.strip())
+    if job.get("supersede_key"):
+        print(f"supersede key {job['supersede_key']}")
+    if job.get("superseded_by"):
+        print(f"superseded by {job['superseded_by']}")
     if job.get("hold_seconds"):
         print(f"hold      {human_duration(job['hold_seconds'])} without a "
               "queue heartbeat cancels it; `ct wait` heartbeats automatically")
@@ -1239,6 +1269,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--idempotency-key", metavar="KEY",
                      help="reuse one job for repeated submissions within the hub "
                           "window instead of taking a new ticket")
+    run.add_argument("--supersede-key", metavar="KEY",
+                     help="cancel older unfinished jobs submitted with the same "
+                          "key, project and --host in favour of this one")
+    run.add_argument("--supersede", choices=["queued", "all"],
+                     help="which older jobs --supersede-key cancels: only "
+                          "queued ones (default), or running ones as well")
     run.add_argument("--hold-while-alive", action="store_true",
                      help="cancel the ticket if the client stops heartbeating "
                           "while the job is queued (ct wait heartbeats for you)")

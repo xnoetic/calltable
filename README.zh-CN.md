@@ -368,6 +368,8 @@ ct run    给工作区做快照并提交任务
             （提交必须包含基线，否则拒绝验收）
           --notify URL（可重复，0.3：带签名的 job.started/finished）
           --idempotency-key KEY（0.3：重试复用同一个号）
+          --supersede-key KEY [--supersede queued|all]
+            （取消同 key、同项目、同 --host 的旧任务）
           --hold-while-alive [--hold-timeout 180s]（0.3：排队期间客户端
             停止心跳就取消）
           --dry-run（打印每个生效的值和它的来源，不提交）
@@ -399,6 +401,10 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 ### 幂等取号 (0.3)
 
 `ct run --idempotency-key <key>`（或 HTTP 头 `Idempotency-Key`）让重试的提交在 hub 的时间窗口内（默认 24 小时）复用同一个任务。key 相同、参数相同（project、host、cmd、base ref、slot、locks、timeout、issue_url、pr_url、description、note）**并且代码内容相同**时，返回原来的任务，不会重新排队。代码身份在工作区干净时是提交 sha，有改动时是快照的 tree hash。所以网络故障后的重试（内容不变）会复用原来的号，内容变了则返回 `409` 并说明冲突。详见 spec §8。
+
+### 顶替过时的号
+
+`ct run --supersede-key <key>` 会取消 key 相同、项目相同、`--host`（主机或主机组）也相同的未结束旧任务，取消和新任务入队在同一个事务里完成。一条工作线用一个 key，例如 `<分支>-<用途>`，新的修复就会顶掉它取代的旧快照。默认只取消 `queued` 的任务；`--supersede all` 连 `running` 的也停掉，包括 Cloud Run 容器还在启动的任务。回执会列出被顶替的任务 id。被顶替的任务记为 `cancelled`（`ct wait` 退出码 `130`），`error` 里写着 `superseded by <新任务 id>`，`superseded_by` 字段是新任务的 id。它和 `--idempotency-key`（内容相同，复用同一个号）方向相反，可以一起用：幂等重放不会取消任何任务。详见 spec §8.1。
 
 ### 排队心跳 (0.3)
 

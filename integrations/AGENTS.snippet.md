@@ -33,7 +33,10 @@ called. Do not stand at the counter asking "is it ready?" in a loop.
 5. Do not run the same verification twice in parallel. If a submission may be
    retried (network error, agent restart), pass a stable
    `--idempotency-key <repo>-<branch>-<sha>-<purpose>` so the retry reuses the
-   same ticket instead of taking a second place in line.
+   same ticket instead of taking a second place in line. If you resubmit
+   because the code changed, pass `--supersede-key <repo>-<branch>-<purpose>`
+   on every submission: your older ticket is cancelled while it is still
+   queued. The key must be yours alone, or you cancel someone else's job.
 6. If the ticket should not survive an abandoned agent session, add
    `--hold-while-alive`: the hub cancels the ticket when no heartbeat arrives
    while it is queued (running jobs are unaffected). `ct wait` heartbeats

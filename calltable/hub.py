@@ -30,7 +30,8 @@ from .config import Config
 from .dashboard import render_page
 from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
                  FINISH_NOT_RUNNING, FINISH_OTHER_OWNER, FINISH_RECORDED,
-                 FINISH_UNKNOWN, QUEUED, TERMINAL, IdempotencyConflict, Store)
+                 FINISH_UNKNOWN, QUEUED, SUPERSEDE_MODES, SUPERSEDE_QUEUED,
+                 TERMINAL, IdempotencyConflict, Store)
 from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
 from .util import (MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
@@ -56,12 +57,12 @@ LINGER_PAUSE = 1.0
 UPLOAD_SLOTS = 2
 #: 单任务最多几个 webhook（防止误提交一个巨大的列表）。
 MAX_JOB_WEBHOOKS = 10
-#: 幂等 key 的合法字符与长度。
+#: 幂等 key 和 supersede key 的合法字符与长度。
 IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                 "idempotency", "queue_hold", "exec_attach", "cloudrun",
-                "base_check", "job_context"]
+                "base_check", "job_context", "supersede"]
 
 
 class BaseNotMerged(ValueError):
@@ -478,6 +479,7 @@ class Hub:
             timeout=timeout, issue_url=meta["issue_url"],
             pr_url=meta["pr_url"], description=meta["description"],
             note=meta["note"], artifact_patterns=artifact_patterns)
+        supersede = self._job_supersede(body)
         job = self.store.create_job(
             project=project, host=host, slot=slot, locks=locks, cmd=cmd,
             profile=(profile.name if profile else ""),
@@ -494,7 +496,8 @@ class Hub:
             dirty=bool(body.get("dirty")),
             timeout=timeout, bundle_id=bundle_id, group_name=group_name,
             targets=targets, webhooks=webhooks, hold_seconds=hold_seconds,
-            idempotency=idempotency, artifact_patterns=artifact_patterns)
+            idempotency=idempotency, artifact_patterns=artifact_patterns,
+            supersede=supersede)
         return job
 
     def _check_base_merged(self, project: str, sha: str, base_ref: str,
@@ -647,6 +650,24 @@ class Hub:
         if hold < 0:
             raise ValueError("hold_seconds must be >= 0")
         return min(hold, 7 * 86400)
+
+    @staticmethod
+    def _job_supersede(body: dict) -> dict | None:
+        """``supersede_key`` + ``supersede``（queued / all）；没给 key 返回 None。"""
+        key = str(body.get("supersede_key") or "").strip()
+        mode = str(body.get("supersede") or "").strip()
+        if not key:
+            if mode:
+                raise ValueError("supersede requires supersede_key")
+            return None
+        if not IDEMPOTENCY_RE.fullmatch(key):
+            raise ValueError(
+                "supersede key must be 1-200 characters of A-Z a-z 0-9 . _ : -")
+        mode = mode or SUPERSEDE_QUEUED
+        if mode not in SUPERSEDE_MODES:
+            raise ValueError(f"supersede must be one of "
+                             f"{', '.join(SUPERSEDE_MODES)}: {mode!r}")
+        return {"key": key, "mode": mode}
 
     def _job_idempotency(self, body: dict, *, project: str, host: str,
                          cmd: list[str], sha: str, tree_sha: str,

@@ -44,7 +44,8 @@ The hub advertises what it supports in `GET /api/health`:
   "ok": true,
   "version": "0.3.0",
   "capabilities": ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                    "idempotency", "queue_hold", "base_check", "job_context"],
+                    "idempotency", "queue_hold", "base_check", "job_context",
+                    "supersede"],
   "webhooks": {"enabled": true, "signature_version": "v1"}
 }
 ```
@@ -268,6 +269,8 @@ Request gains three optional members plus one header:
 | `hold_seconds` | integer | queue hold: if > 0 the job is cancelled when no heartbeat arrives for this long while queued; `0` disables it (default) |
 | `idempotency_key` | string | alternative to the `Idempotency-Key` header (§8) |
 | `Idempotency-Key` | header | preferred way to send the key |
+| `supersede_key` | string | cancel older unfinished jobs with the same key, project and requested host (§8.1) |
+| `supersede` | string | `queued` (default) or `all`; only valid together with `supersede_key` |
 | `artifact_patterns` | array of strings | worktree-relative artifact globs from the repository declaration; replace the profile's `artifacts` for this job, echoed on the job (`null` when absent). At most 100 patterns, each at most 256 characters with at most 4 runs of `*`. See [`repo-declaration.md`](repo-declaration.md) |
 | `issue_url` | string | HTTP/HTTPS URL of the issue this job works on (at most 2048 chars; PR/MR URLs are rejected here). Required together with `pr_url` / `description`: at least one of `issue_url`, `pr_url`, or `description` must be non-empty |
 | `pr_url` | string | HTTP/HTTPS URL of the pull/merge request this job verifies (at most 2048 chars; issue URLs are rejected here) |
@@ -580,6 +583,35 @@ makes ticket taking safe to retry.
   such a hub is upgraded, a retry (same key) of a submission that declared
   artifacts is answered with `409` rather than as a replay; see
   [`repo-declaration.md`](repo-declaration.md) §5.
+
+### 8.1 Superseding older jobs (`supersede` capability)
+
+`supersede_key` marks jobs that replace each other. When a job is created with
+a key, the hub cancels, in the same `BEGIN IMMEDIATE` transaction, every other
+job that has the same `supersede_key`, the same `project` and the same requested
+target (the host or host group named in the submission, not the member that
+claimed it), and that is not yet settled or being cancelled. Without a key
+nothing changes.
+
+* Key format: the same as an idempotency key.
+* `supersede: "queued"` (default) cancels only `queued` jobs. A job reserved for
+  a provider host whose container has not attached yet is already `running`, so
+  it is left alone.
+* `supersede: "all"` also sets `cancel_requested` on `running` jobs; they stop
+  through the normal cancel path (§2, cancel takes precedence).
+* The receipt of the new job carries `superseded`, the ids it replaced, oldest
+  first. The job object echoes `supersede_key`.
+* A replaced job ends as `cancelled`. `superseded_by` holds the id of the new
+  job, and `error` starts with `superseded by <id>`. `superseded_by` is set as
+  soon as the cancel is requested. `ct wait` exits `130` as for any other
+  cancel; use `superseded_by` to tell the two apart.
+* An idempotent replay creates no job and cancels nothing; its receipt repeats
+  the `superseded` list of the original. `supersede_key` and `supersede` are not
+  part of the idempotency fingerprint.
+* An invalid key, an unknown mode, or a mode without a key is answered with
+  `400`.
+* A hub without this capability ignores both members; `ct run` notices that
+  `supersede_key` is not echoed and prints a warning.
 
 ## 9. Versioning and compatibility
 

@@ -238,6 +238,9 @@ MIGRATIONS = [
     ("jobs", "pr_url", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "description", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "note", "TEXT NOT NULL DEFAULT ''"),
+    # 自动顶替：提交时带的 key；以及顶替掉本任务的新任务 id（空串表示没被顶替）。
+    ("jobs", "supersede_key", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "superseded_by", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 #: provider 预留任务时写进 ``jobs.worker`` 的占位前缀；执行器 attach 后替换。
@@ -272,9 +275,18 @@ FINISH_BAD_REQUEST = "bad_request"
 
 RUNNING = "running"
 QUEUED = "queued"
+#: 自动顶替的范围：只取消排队中的旧任务 / 连运行中的一起取消。
+SUPERSEDE_QUEUED = "queued"
+SUPERSEDE_ALL = "all"
+SUPERSEDE_MODES = (SUPERSEDE_QUEUED, SUPERSEDE_ALL)
 TERMINAL = ("succeeded", "failed", "cancelled", "timeout", "error")
 #: 取消的任务没有真实退出码时用的退出码（与排队中直接取消一致）。
 CANCELLED_EXIT_CODE = -2
+
+
+def superseded_note(job_id: str) -> str:
+    """被顶替的任务写进 ``error`` 的说明。"""
+    return f"superseded by {job_id}"
 
 
 def cancel_precedence(status: str, exit_code: int | None,
@@ -683,9 +695,16 @@ class Store:
                    webhooks: list[str] | None = None,
                    hold_seconds: int = 0,
                    idempotency: dict | None = None,
-                   artifact_patterns: list[str] | None = None) -> dict:
-        """创建任务；``idempotency`` = {key, fingerprint, window} 时原子去重。"""
+                   artifact_patterns: list[str] | None = None,
+                   supersede: dict | None = None) -> dict:
+        """创建任务；``idempotency`` = {key, fingerprint, window} 时原子去重。
+
+        ``supersede`` = {key, mode} 时在同一个事务里取消同键的旧任务
+        （:meth:`_supersede_locked`），被顶替的任务 id 放在返回值的
+        ``superseded`` 里。幂等重放不建新任务，也就不顶替任何任务。
+        """
         job_id = new_id()
+        superseded: list[str] = []
         replay_id = ""
         with self.lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -697,6 +716,9 @@ class Store:
                         job = self.job(replay_id)
                         if job is not None:
                             job["idempotent_replay"] = True
+                            if job["supersede_key"]:
+                                job["superseded"] = self._superseded_ids(
+                                    replay_id)
                             return job
                         replay_id = ""
                 self.conn.execute(
@@ -705,8 +727,9 @@ class Store:
                            description, note, sha, base_ref, base_ref_sha,
                            base_sha, dirty, status, created, timeout, bundle_id,
                            group_name, targets, webhooks, hold_seconds,
-                           last_hold, idempotency_key, artifact_patterns)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           last_hold, idempotency_key, artifact_patterns,
+                           supersede_key)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, project, host, slot, json_dumps(locks), json_dumps(cmd),
                      profile, submitter, agent, label, issue_url, pr_url,
                      description, note, sha, base_ref, base_ref_sha,
@@ -716,7 +739,8 @@ class Store:
                      (now() if hold_seconds else None),
                      (idempotency or {}).get("key", ""),
                      ("" if artifact_patterns is None
-                      else json_dumps(list(artifact_patterns)))))
+                      else json_dumps(list(artifact_patterns))),
+                     (supersede or {}).get("key", "")))
                 if bundle_id:
                     self.conn.execute("UPDATE bundles SET job_id=? WHERE id=?",
                                       (job_id, bundle_id))
@@ -727,11 +751,48 @@ class Store:
                         (idempotency["key"], job_id, idempotency["fingerprint"],
                          now()))
                 self._emit_locked(job_id, "job.queued")
+                if supersede:
+                    superseded = self._supersede_locked(
+                        job_id, project, host, supersede["key"],
+                        supersede.get("mode") or SUPERSEDE_QUEUED)
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
-        return self.job(job_id)
+        job = self.job(job_id)
+        if supersede and job is not None:
+            job["superseded"] = superseded
+        return job
+
+    def _supersede_locked(self, job_id: str, project: str, host: str,
+                          key: str, mode: str) -> list[str]:
+        """取消同项目、同提交目标、同键的旧任务，返回它们的 id（旧的在前）。
+
+        提交目标是提交时写的主机或主机组：组任务被领走后 ``host`` 会变成实际
+        主机，所以优先看 ``group_name``。provider 预留（``pending:``）的任务
+        状态已经是 running，``queued`` 模式不动它。已经请求过取消的任务不算
+        被顶替。调用方负责事务；``self.lock`` 必须已持有。
+        """
+        statuses = ((QUEUED, RUNNING) if mode == SUPERSEDE_ALL else (QUEUED,))
+        rows = self.conn.execute(
+            "SELECT id, status FROM jobs WHERE status IN "
+            f"({','.join('?' * len(statuses))}) AND project=? "
+            "AND supersede_key=? AND COALESCE(NULLIF(group_name, ''), host)=? "
+            "AND cancel_requested=0 AND id!=? ORDER BY created, rowid",
+            (*statuses, project, key, host, job_id)).fetchall()
+        for row in rows:
+            self.conn.execute("UPDATE jobs SET superseded_by=? WHERE id=?",
+                              (job_id, row["id"]))
+            self._cancel_locked(row["id"], row["status"],
+                                error=superseded_note(job_id))
+        return [row["id"] for row in rows]
+
+    def _superseded_ids(self, job_id: str) -> list[str]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id FROM jobs WHERE superseded_by=? "
+                "ORDER BY created, rowid", (job_id,)).fetchall()
+        return [row["id"] for row in rows]
 
     def _idempotent_job_locked(self, idempotency: dict) -> str:
         """已有 key：一致则返回旧 job id，不一致抛 IdempotencyConflict。
@@ -1156,22 +1217,31 @@ class Store:
                 if job is None:
                     self.conn.execute("COMMIT")
                     return None
-                if job["status"] == QUEUED:
-                    # 排队中直接取消：没有执行器会来上报，清理时间在这里定。
-                    self.conn.execute(
-                        "UPDATE jobs SET status='cancelled', cancel_requested=1, "
-                        "finished=?, exit_code=-2, "
-                        "cleanup_at=COALESCE(cleanup_at, ?) WHERE id=?",
-                        (now(), self._default_cleanup_at("cancelled"), job_id))
-                    self._emit_locked(job_id, "job.finished")
-                elif job["status"] == RUNNING:
-                    self.conn.execute(
-                        "UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+                self._cancel_locked(job_id, job["status"])
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
         return self.job(job_id)
+
+    def _cancel_locked(self, job_id: str, status: str, error: str = "") -> None:
+        """排队中的直接记成 ``cancelled``，运行中的置位 ``cancel_requested``。
+
+        ``error`` 只写给排队中的任务；运行中的由 :meth:`_finish_locked` 在结算
+        时写。调用方负责事务；``self.lock`` 必须已持有。
+        """
+        if status == QUEUED:
+            # 排队中直接取消：没有执行器会来上报，清理时间在这里定。
+            self.conn.execute(
+                "UPDATE jobs SET status='cancelled', cancel_requested=1, "
+                "finished=?, exit_code=?, error=COALESCE(NULLIF(?, ''), error), "
+                "cleanup_at=COALESCE(cleanup_at, ?) WHERE id=?",
+                (now(), CANCELLED_EXIT_CODE, error,
+                 self._default_cleanup_at("cancelled"), job_id))
+            self._emit_locked(job_id, "job.finished")
+        elif status == RUNNING:
+            self.conn.execute(
+                "UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
 
     # ------------------------------------------------------------ Cloud Run
     def _cooling_down(self, host: str, now_ts: float) -> bool:
@@ -1490,10 +1560,13 @@ class Store:
                        error: str = "", cleanup_at: float | None = None,
                        failure_cleanup_at: float | None = None) -> None:
         previous = self.conn.execute(
-            "SELECT status, cancel_requested FROM jobs WHERE id=?",
+            "SELECT status, cancel_requested, superseded_by FROM jobs WHERE id=?",
             (job_id,)).fetchone()
         if previous is not None and previous["cancel_requested"]:
             status, exit_code, error = cancel_precedence(status, exit_code, error)
+            if previous["superseded_by"]:
+                note = superseded_note(previous["superseded_by"])
+                error = f"{note}; {error}" if error else note
         if status != "succeeded" and failure_cleanup_at is not None:
             cleanup_at = failure_cleanup_at
         # 调用方没给清理时间（hub 自己结算：心跳对账、主机失联、hold 过期）且
