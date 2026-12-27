@@ -68,6 +68,7 @@ calltable/
   profiles.py    profile loading, rules, host inference
   repoconf.py    repository declaration .calltable.json (ct run defaults, tasks)
   db.py          SQLite schema, atomic scheduling, reconciliation
+  states.py      job terminal states shared by hub, executor, CLI and dashboard
   hub.py         HTTP JSON API + dashboard routes + janitor
   client.py      standard-library hub client (streaming upload/download)
   executor.py    claim, prepare, run, log pump, sampling, artifacts, retries

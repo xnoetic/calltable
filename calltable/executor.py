@@ -41,6 +41,7 @@ from pathlib import Path
 from . import __version__, changes, disk, gitops, proc, proc_init
 from .client import HubClient, HubError
 from .config import Config
+from .states import TERMINAL
 from .util import now, parse_size, valid_project_name
 
 LOG_CHUNK = 32 * 1024
@@ -51,8 +52,6 @@ LOG_DRAIN_SECONDS = 15.0
 #: 本地用的收尾原因，不是 hub 的任务状态：hub 已经不认这条任务是本执行器在跑
 #: （已结算 / 放回了队列 / 换了执行者），本地停掉，不上报。
 REVOKED = "revoked"
-#: hub 的终态（与 db.TERMINAL 相同；执行器不引用 hub 侧的模块）。
-TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "error")
 #: provider 预留任务时写在 worker 上的占位前缀（与 db.PENDING_WORKER_PREFIX 相同）。
 PENDING_WORKER_PREFIX = "pending:"
 MAX_ARTIFACTS = 200
@@ -460,7 +459,7 @@ class Executor:
         status = state.get("status")
         if not status:
             return ""
-        if status in TERMINAL_STATUSES:
+        if status in TERMINAL:
             detail = " ".join(str(state.get("error") or "").split())[:200]
             return (f"the hub already settled it as {status}"
                     + (f" ({detail})" if detail else ""))

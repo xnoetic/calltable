@@ -134,8 +134,12 @@ class StoreLockCoverageTests(unittest.TestCase):
 
     def _scan(self, node: ast.AST, locked: bool, found: list) -> None:
         if isinstance(node, ast.With):
-            # Condition(self.lock) 和 self.lock 是同一把锁。
+            # Condition(self.lock) 和 self.lock 是同一把锁；self._transaction()
+            # 先拿 self.lock 再开事务。
             holds = any(self._is_self_attr(item.context_expr, "lock", "_changed")
+                        or (isinstance(item.context_expr, ast.Call)
+                            and self._is_self_attr(item.context_expr.func,
+                                                   "_transaction"))
                         for item in node.items)
             for child in node.body:
                 self._scan(child, locked or holds, found)

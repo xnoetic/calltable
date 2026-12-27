@@ -21,11 +21,11 @@ from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
 from .profiles import find_profile, load_profiles, resolve_job, resolve_host
 from .seed import SeedError, mirror_root_for, seed as seed_mirror
+from .states import TERMINAL
 from .util import (KEY_RE, format_job_context, host_status_label, human_bytes,
                    human_duration, parse_duration, validate_job_metadata)
 from .webhooks import validate_url
 
-TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "error")
 #: 本地 --timeout 先到期（任务可能还在跑）：agent 可据此重试。
 EXIT_WAIT_TIMEOUT = 75
 #: 长轮询单次最长等待（服务端也会截到 60s）。
@@ -780,7 +780,7 @@ def _follow(client: HubClient, job_id: str, timeout: float | None,
             if stream_logs:
                 _drain_logs(client, job_id, offset, job)
             _report_wait_result(job, until)
-            if until == "started" and job.get("status") not in TERMINAL_STATUSES:
+            if until == "started" and job.get("status") not in TERMINAL:
                 return 0
             return _exit_code(job)
         if probed:
@@ -861,7 +861,7 @@ def _drain_logs(client: HubClient, job_id: str, offset: int, job: dict) -> int:
 
 
 def _satisfied(job: dict, until: str) -> bool:
-    if job.get("status") in TERMINAL_STATUSES:
+    if job.get("status") in TERMINAL:
         return True
     if until == "started":
         return job.get("started") is not None
@@ -869,7 +869,7 @@ def _satisfied(job: dict, until: str) -> bool:
 
 
 def _report_wait_result(job: dict, until: str) -> None:
-    if until == "started" and job.get("status") not in TERMINAL_STATUSES:
+    if until == "started" and job.get("status") not in TERMINAL:
         print(f"[started] {job['id']} host={job.get('host')} "
               f"slot={job.get('slot')}")
         return
@@ -1020,7 +1020,7 @@ def cmd_apply(config: Config, args) -> int:
 
 def _captured_changes(job: dict) -> dict:
     """任务的改动产物；没有时说清楚原因。"""
-    if job["status"] not in TERMINAL_STATUSES:
+    if job["status"] not in TERMINAL:
         raise changes.ChangesError(f"job {job['id']} is still {job['status']}")
     if not job.get("capture_diff"):
         raise changes.ChangesError(f"job {job['id']} was submitted without "
@@ -1076,8 +1076,7 @@ def cmd_logs(config: Config, args) -> int:
             sys.stdout.write(payload.decode("utf-8", "replace"))
             sys.stdout.flush()
             offset = int(headers.get("X-Calltable-Next", offset + len(payload)))
-        terminal = job["status"] in ("succeeded", "failed", "cancelled",
-                                     "timeout", "error")
+        terminal = job["status"] in TERMINAL
         if not args.follow:
             return 0
         if terminal and not payload:

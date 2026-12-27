@@ -23,13 +23,17 @@ import sqlite3
 import statistics
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+from .states import FAILED_OR_CANCELLED, TERMINAL
 from .util import iso, json_dumps, json_loads, new_id, now
 
 #: 主机心跳超时（秒）。15 分钟：网络抖动/短暂挂起不应该误杀任务。
 HOST_STALE_SECONDS = 900
+#: 主机在线：最近一次心跳距今不超过这么多秒（恰好相等也算在线）。
+HOST_ONLINE_SECONDS = 90
 #: 连续多少次心跳没有报告某任务就回收。
 MISSING_STRIKES = 2
 #: 单任务日志硬上限。
@@ -281,9 +285,21 @@ QUEUED = "queued"
 SUPERSEDE_QUEUED = "queued"
 SUPERSEDE_ALL = "all"
 SUPERSEDE_MODES = (SUPERSEDE_QUEUED, SUPERSEDE_ALL)
-TERMINAL = ("succeeded", "failed", "cancelled", "timeout", "error")
 #: 取消的任务没有真实退出码时用的退出码（与排队中直接取消一致）。
 CANCELLED_EXIT_CODE = -2
+
+
+def _sql_statuses(statuses: tuple[str, ...]) -> str:
+    """把状态常量写成 SQL 的 ``IN`` 列表。只用于本仓库的常量，不接外部输入。"""
+    return "(" + ",".join(f"'{status}'" for status in statuses) + ")"
+
+
+_TERMINAL_SQL = _sql_statuses(TERMINAL)
+
+
+def host_online(last_seen: float | None, now_ts: float) -> bool:
+    """主机现在算不算在线。看板 / ``ct hosts`` 和调度共用这一条规则。"""
+    return bool(last_seen) and now_ts - last_seen <= HOST_ONLINE_SECONDS
 
 
 def superseded_note(job_id: str) -> str:
@@ -401,6 +417,26 @@ class Store:
         except Exception:
             pass
 
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """持锁开一个写事务：正常离开（含提前 ``return``）提交，抛异常回滚。
+
+        一次写不止一条语句的方法都用它：连接是 autocommit 的，不开事务的话每条
+        语句各自提交，中途失败会留下写了一半的状态。不能嵌套；事务里要调用的
+        方法用 ``_locked`` 结尾的那些。
+        """
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except BaseException:
+                # 磁盘满之类的错误 SQLite 会自己先回滚，再发 ROLLBACK 只会报错，
+                # 盖住真正的原因。
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+
     # ------------------------------------------------------------ 变化通知
     def _bump(self) -> None:
         """状态变化：唤醒长轮询 / SSE 线程（调用方已持有 self.lock）。"""
@@ -451,7 +487,7 @@ class Store:
             for retention, clause in (
                     (self.retention_success, "status='succeeded'"),
                     (self.retention_failure,
-                     "status IN ('failed','cancelled','timeout','error')")):
+                     f"status IN {_sql_statuses(FAILED_OR_CANCELLED)}")):
                 if retention is None:
                     continue
                 cursor = self.conn.execute(
@@ -492,67 +528,61 @@ class Store:
         """
         reaped: list[dict] = []
         now_ts = now()
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.conn.execute(
-                    "SELECT * FROM hosts WHERE name=?", (name,)).fetchone()
-                system_json = json_dumps(system) if system else None
-                if row is None:
+        with self._transaction():
+            row = self.conn.execute(
+                "SELECT * FROM hosts WHERE name=?", (name,)).fetchone()
+            system_json = json_dumps(system) if system else None
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO hosts(name, os, slots, labels, note, version, "
+                    "last_seen, worker, heartbeat_jobs, system) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (name, os_name, "{}", "[]", "", version, now_ts, worker,
+                     json_dumps(sorted(running)), system_json or "{}"))
+            else:
+                self.conn.execute(
+                    "UPDATE hosts SET last_seen=?, worker=?, heartbeat_jobs=?, "
+                    "os=COALESCE(NULLIF(?,''), os), "
+                    "version=COALESCE(NULLIF(?,''), version), "
+                    "system=CASE WHEN ? IS NULL THEN system ELSE ? END "
+                    "WHERE name=?",
+                    (now_ts, worker, json_dumps(sorted(running)), os_name,
+                     version, system_json, system_json, name))
+            reported = set(running)
+            jobs = self.conn.execute(
+                "SELECT * FROM jobs WHERE status='running' AND host=?",
+                (name,)).fetchall()
+            for job in jobs:
+                if ephemeral and job["worker"] != worker:
+                    continue
+                if job["worker"] != worker:
+                    # 执行器重启（或这条任务从来没绑定 worker）：本实例不会再
+                    # 报告它，立即回收，槽位/锁马上释放。
+                    self._finish_locked(
+                        job["id"], "error", -1,
+                        f"executor worker changed ({job['worker'] or '-'} -> "
+                        f"{worker}); reaped")
+                    reaped.append(self.job(job["id"]))
+                    continue
+                if job["id"] in reported:
                     self.conn.execute(
-                        "INSERT INTO hosts(name, os, slots, labels, note, version, "
-                        "last_seen, worker, heartbeat_jobs, system) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (name, os_name, "{}", "[]", "", version, now_ts, worker,
-                         json_dumps(sorted(running)), system_json or "{}"))
+                        "UPDATE jobs SET misses=0, needs_reconcile=0 WHERE id=?",
+                        (job["id"],))
+                    if ephemeral:
+                        self.conn.execute(
+                            "UPDATE cloud_executions SET last_seen=? "
+                            "WHERE job_id=?", (now_ts, job["id"]))
+                    continue
+                misses = int(job["misses"]) + 1
+                if misses >= MISSING_STRIKES:
+                    self._finish_locked(
+                        job["id"], "error", -1,
+                        "job missing from executor heartbeat "
+                        f"{misses} times; reaped")
+                    reaped.append(self.job(job["id"]))
                 else:
                     self.conn.execute(
-                        "UPDATE hosts SET last_seen=?, worker=?, heartbeat_jobs=?, "
-                        "os=COALESCE(NULLIF(?,''), os), "
-                        "version=COALESCE(NULLIF(?,''), version), "
-                        "system=CASE WHEN ? IS NULL THEN system ELSE ? END "
-                        "WHERE name=?",
-                        (now_ts, worker, json_dumps(sorted(running)), os_name,
-                         version, system_json, system_json, name))
-                reported = set(running)
-                jobs = self.conn.execute(
-                    "SELECT * FROM jobs WHERE status='running' AND host=?",
-                    (name,)).fetchall()
-                for job in jobs:
-                    if ephemeral and job["worker"] != worker:
-                        continue
-                    if job["worker"] != worker:
-                        # 执行器重启（或这条任务从来没绑定 worker）：本实例不会再
-                        # 报告它，立即回收，槽位/锁马上释放。
-                        self._finish_locked(
-                            job["id"], "error", -1,
-                            f"executor worker changed ({job['worker'] or '-'} -> "
-                            f"{worker}); reaped")
-                        reaped.append(self.job(job["id"]))
-                        continue
-                    if job["id"] in reported:
-                        self.conn.execute(
-                            "UPDATE jobs SET misses=0, needs_reconcile=0 WHERE id=?",
-                            (job["id"],))
-                        if ephemeral:
-                            self.conn.execute(
-                                "UPDATE cloud_executions SET last_seen=? "
-                                "WHERE job_id=?", (now_ts, job["id"]))
-                        continue
-                    misses = int(job["misses"]) + 1
-                    if misses >= MISSING_STRIKES:
-                        self._finish_locked(
-                            job["id"], "error", -1,
-                            "job missing from executor heartbeat "
-                            f"{misses} times; reaped")
-                        reaped.append(self.job(job["id"]))
-                    else:
-                        self.conn.execute(
-                            "UPDATE jobs SET misses=? WHERE id=?", (misses, job["id"]))
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+                        "UPDATE jobs SET misses=? WHERE id=?", (misses, job["id"]))
         return [job for job in reaped if job]
 
     def touch_host(self, name: str) -> None:
@@ -567,28 +597,22 @@ class Store:
         """
         reaped: list[dict] = []
         cutoff = now() - stale_seconds
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self.conn.execute(
-                    "SELECT h.name AS host, h.last_seen AS seen, j.* "
-                    "FROM jobs j JOIN hosts h ON h.name=j.host "
-                    "WHERE j.status='running'").fetchall()
-                for row in rows:
-                    if row["host"] in skip_hosts:
-                        continue
-                    seen = row["seen"]
-                    if seen and seen > cutoff:
-                        continue
-                    self._finish_locked(
-                        row["id"], "error", -1,
-                        f"host {row['host']} heartbeat lost "
-                        f"(last seen {int(now() - (seen or 0))}s ago); reaped")
-                    reaped.append(self.job(row["id"]))
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            rows = self.conn.execute(
+                "SELECT h.name AS host, h.last_seen AS seen, j.* "
+                "FROM jobs j JOIN hosts h ON h.name=j.host "
+                "WHERE j.status='running'").fetchall()
+            for row in rows:
+                if row["host"] in skip_hosts:
+                    continue
+                seen = row["seen"]
+                if seen and seen > cutoff:
+                    continue
+                self._finish_locked(
+                    row["id"], "error", -1,
+                    f"host {row['host']} heartbeat lost "
+                    f"(last seen {int(now() - (seen or 0))}s ago); reaped")
+                reaped.append(self.job(row["id"]))
         return [job for job in reaped if job]
 
     def hosts(self) -> list[dict]:
@@ -618,7 +642,7 @@ class Store:
                 "note": row["note"],
                 "version": row["version"],
                 "last_seen": row["last_seen"],
-                "online": (now_ts - row["last_seen"]) < 90,
+                "online": host_online(row["last_seen"], now_ts),
                 "worker": row["worker"],
                 "used": used,
                 "locks": sorted(set(locks)),
@@ -709,59 +733,52 @@ class Store:
         job_id = new_id()
         superseded: list[str] = []
         replay_id = ""
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                if idempotency:
-                    replay_id = self._idempotent_job_locked(idempotency)
-                    if replay_id:
-                        self.conn.execute("COMMIT")
-                        job = self.job(replay_id)
-                        if job is not None:
-                            job["idempotent_replay"] = True
-                            if job["supersede_key"]:
-                                job["superseded"] = self._superseded_ids(
-                                    replay_id)
-                            return job
-                        replay_id = ""
+        with self._transaction():
+            if idempotency:
+                replay_id = self._idempotent_job_locked(idempotency)
+                if replay_id:
+                    job = self.job(replay_id)
+                    if job is not None:
+                        job["idempotent_replay"] = True
+                        if job["supersede_key"]:
+                            job["superseded"] = self._superseded_ids(
+                                replay_id)
+                        return job
+                    replay_id = ""
+            self.conn.execute(
+                """INSERT INTO jobs(id, project, host, slot, locks, cmd, profile,
+                       submitter, agent, label, issue_url, pr_url,
+                       description, note, sha, base_ref, base_ref_sha,
+                       base_sha, dirty, status, created, timeout, bundle_id,
+                       group_name, targets, webhooks, hold_seconds,
+                       last_hold, idempotency_key, artifact_patterns,
+                       supersede_key, capture_diff)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (job_id, project, host, slot, json_dumps(locks), json_dumps(cmd),
+                 profile, submitter, agent, label, issue_url, pr_url,
+                 description, note, sha, base_ref, base_ref_sha,
+                 base_sha, 1 if dirty else 0, QUEUED, now(), timeout, bundle_id,
+                 group_name, json_dumps(targets or [host]),
+                 json_dumps(webhooks or []), int(hold_seconds or 0),
+                 (now() if hold_seconds else None),
+                 (idempotency or {}).get("key", ""),
+                 ("" if artifact_patterns is None
+                  else json_dumps(list(artifact_patterns))),
+                 (supersede or {}).get("key", ""), capture_diff))
+            if bundle_id:
+                self.conn.execute("UPDATE bundles SET job_id=? WHERE id=?",
+                                  (job_id, bundle_id))
+            if idempotency:
                 self.conn.execute(
-                    """INSERT INTO jobs(id, project, host, slot, locks, cmd, profile,
-                           submitter, agent, label, issue_url, pr_url,
-                           description, note, sha, base_ref, base_ref_sha,
-                           base_sha, dirty, status, created, timeout, bundle_id,
-                           group_name, targets, webhooks, hold_seconds,
-                           last_hold, idempotency_key, artifact_patterns,
-                           supersede_key, capture_diff)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (job_id, project, host, slot, json_dumps(locks), json_dumps(cmd),
-                     profile, submitter, agent, label, issue_url, pr_url,
-                     description, note, sha, base_ref, base_ref_sha,
-                     base_sha, 1 if dirty else 0, QUEUED, now(), timeout, bundle_id,
-                     group_name, json_dumps(targets or [host]),
-                     json_dumps(webhooks or []), int(hold_seconds or 0),
-                     (now() if hold_seconds else None),
-                     (idempotency or {}).get("key", ""),
-                     ("" if artifact_patterns is None
-                      else json_dumps(list(artifact_patterns))),
-                     (supersede or {}).get("key", ""), capture_diff))
-                if bundle_id:
-                    self.conn.execute("UPDATE bundles SET job_id=? WHERE id=?",
-                                      (job_id, bundle_id))
-                if idempotency:
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO idempotency(key, job_id, "
-                        "fingerprint, created) VALUES(?,?,?,?)",
-                        (idempotency["key"], job_id, idempotency["fingerprint"],
-                         now()))
-                self._emit_locked(job_id, "job.queued")
-                if supersede:
-                    superseded = self._supersede_locked(
-                        job_id, project, host, supersede["key"],
-                        supersede.get("mode") or SUPERSEDE_QUEUED)
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+                    "INSERT OR REPLACE INTO idempotency(key, job_id, "
+                    "fingerprint, created) VALUES(?,?,?,?)",
+                    (idempotency["key"], job_id, idempotency["fingerprint"],
+                     now()))
+            self._emit_locked(job_id, "job.queued")
+            if supersede:
+                superseded = self._supersede_locked(
+                    job_id, project, host, supersede["key"],
+                    supersede.get("mode") or SUPERSEDE_QUEUED)
         job = self.job(job_id)
         if supersede and job is not None:
             job["superseded"] = superseded
@@ -919,7 +936,7 @@ class Store:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT status, COUNT(*) AS n FROM jobs WHERE finished>=? "
-                "AND status IN ('succeeded','failed','cancelled','timeout','error') "
+                f"AND status IN {_TERMINAL_SQL} "
                 "GROUP BY status", (float(since),)).fetchall()
         return {r["status"]: r["n"] for r in rows}
 
@@ -1110,121 +1127,103 @@ class Store:
           锁空闲」的成员才有资格领取，其余成员继续等。
         * 主机的 ``slots`` 为空（或没配）时上限按 **0** 处理。
         """
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                hosts = {row["name"]: row for row in self.conn.execute(
-                    "SELECT * FROM hosts")}
-                if host not in hosts:
-                    self.conn.execute("COMMIT")
-                    return None
-                if hosts[host]["draining"]:
-                    # drain 中的主机不接新任务（部署重启前用）。
-                    self.conn.execute("COMMIT")
-                    return None
-                if (json_loads(hosts[host]["system"], {}) or {}).get("disk_low"):
-                    # 磁盘/ runs 超水位的主机不接新任务，先把空间清出来。
-                    self.conn.execute("COMMIT")
-                    return None
-                now_ts = now()
-                if self._cooling_down(host, now_ts):
-                    self.conn.execute("COMMIT")
-                    return None
-                running = self.conn.execute(
-                    "SELECT * FROM jobs WHERE status='running'").fetchall()
-                used: dict[str, dict[str, int]] = {}
-                for job in running:
-                    bucket = used.setdefault(job["host"], {})
-                    bucket[job["slot"]] = bucket.get(job["slot"], 0) + 1
-                held_locks = self._held_lock_keys(running)
+        with self._transaction():
+            hosts = {row["name"]: row for row in self.conn.execute(
+                "SELECT * FROM hosts")}
+            if host not in hosts:
+                return None
+            if hosts[host]["draining"]:
+                # drain 中的主机不接新任务（部署重启前用）。
+                return None
+            if (json_loads(hosts[host]["system"], {}) or {}).get("disk_low"):
+                # 磁盘/ runs 超水位的主机不接新任务，先把空间清出来。
+                return None
+            now_ts = now()
+            if self._cooling_down(host, now_ts):
+                return None
+            running = self.conn.execute(
+                "SELECT * FROM jobs WHERE status='running'").fetchall()
+            used: dict[str, dict[str, int]] = {}
+            for job in running:
+                bucket = used.setdefault(job["host"], {})
+                bucket[job["slot"]] = bucket.get(job["slot"], 0) + 1
+            held_locks = self._held_lock_keys(running)
 
-                candidates = self.conn.execute(
-                    "SELECT * FROM jobs WHERE status='queued' "
-                    "ORDER BY created").fetchall()
-                chosen = None
-                selected_host = None
-                for job in candidates:
-                    targets = json_loads(job["targets"], []) or [job["host"]]
-                    if host not in targets:
+            candidates = self.conn.execute(
+                "SELECT * FROM jobs WHERE status='queued' "
+                "ORDER BY created").fetchall()
+            chosen = None
+            selected_host = None
+            for job in candidates:
+                targets = json_loads(job["targets"], []) or [job["host"]]
+                if host not in targets:
+                    continue
+                selected = None
+                for member in targets:
+                    row = hosts.get(member)
+                    if row is None:
                         continue
-                    selected = None
-                    for member in targets:
-                        row = hosts.get(member)
-                        if row is None:
-                            continue
-                        # 组任务只派给能跑这个项目的成员（hub 判断：不借用别的
-                        # 主机的 profile，不派给 unsupported 的成员）。提交时
-                        # 已经按同一条判断过滤过 targets；这里再查一遍，管住
-                        # 过滤上线前就在排队的任务。
-                        if (job["group_name"] and self.member_filter is not None
-                                and not self.member_filter(
-                                    job["project"], member, job["profile"])):
-                            continue
-                        # 离线主机不能作为「首选成员」，否则会把任务饿死。
-                        if not row["last_seen"] or now_ts - row["last_seen"] > 90:
-                            continue
-                        if row["draining"]:
-                            continue
-                        if (json_loads(row["system"], {}) or {}).get("disk_low"):
-                            continue
-                        # 冷却中的 provider 主机不能当「首选成员」，否则它会
-                        # 挡住排在后面、已经有空位的成员。
-                        if self._cooling_down(member, now_ts):
-                            continue
-                        limits = json_loads(row["slots"], {})
-                        limit = int(limits.get(job["slot"], 0))
-                        member_used = used.get(member, {})
-                        if member_used.get(job["slot"], 0) >= limit:
-                            continue
-                        # 执行器自己的并发上限满了，它不会再来领；还把它当首选
-                        # 成员的话，组任务会一直等它，后面有空的成员也领不到。
-                        if _at_executor_capacity(row["system"], member_used):
-                            continue
-                        expanded = self.expand_locks(json_loads(job["locks"], []),
-                                                     member)
-                        if self._lock_keys(expanded, member) & held_locks:
-                            continue
-                        selected = member
-                        break
-                    if selected != host:
+                    # 组任务只派给能跑这个项目的成员（hub 判断：不借用别的
+                    # 主机的 profile，不派给 unsupported 的成员）。提交时
+                    # 已经按同一条判断过滤过 targets；这里再查一遍，管住
+                    # 过滤上线前就在排队的任务。
+                    if (job["group_name"] and self.member_filter is not None
+                            and not self.member_filter(
+                                job["project"], member, job["profile"])):
                         continue
-                    chosen = job
-                    selected_host = selected
+                    # 离线主机不能作为「首选成员」，否则会把任务饿死。
+                    if not host_online(row["last_seen"], now_ts):
+                        continue
+                    if row["draining"]:
+                        continue
+                    if (json_loads(row["system"], {}) or {}).get("disk_low"):
+                        continue
+                    # 冷却中的 provider 主机不能当「首选成员」，否则它会
+                    # 挡住排在后面、已经有空位的成员。
+                    if self._cooling_down(member, now_ts):
+                        continue
+                    limits = json_loads(row["slots"], {})
+                    limit = int(limits.get(job["slot"], 0))
+                    member_used = used.get(member, {})
+                    if member_used.get(job["slot"], 0) >= limit:
+                        continue
+                    # 执行器自己的并发上限满了，它不会再来领；还把它当首选
+                    # 成员的话，组任务会一直等它，后面有空的成员也领不到。
+                    if _at_executor_capacity(row["system"], member_used):
+                        continue
+                    expanded = self.expand_locks(json_loads(job["locks"], []),
+                                                 member)
+                    if self._lock_keys(expanded, member) & held_locks:
+                        continue
+                    selected = member
                     break
-                if chosen is None:
-                    self.conn.execute("COMMIT")
-                    return None
-                locks = self.expand_locks(json_loads(chosen["locks"], []),
-                                          selected_host)
-                # lock_templates 留住展开前的锁：provider 主机没拉起来时
-                # （requeue_unattached）要原样放回队列，展开是不可逆的。
-                self.conn.execute(
-                    "UPDATE jobs SET status='running', started=?, worker=?, "
-                    "host=?, locks=?, lock_templates=?, misses=0, "
-                    "needs_reconcile=0 WHERE id=? AND status='queued'",
-                    (now(), worker, selected_host, json_dumps(locks),
-                     chosen["locks"], chosen["id"]))
-                self._emit_locked(chosen["id"], "job.started")
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+                if selected != host:
+                    continue
+                chosen = job
+                selected_host = selected
+                break
+            if chosen is None:
+                return None
+            locks = self.expand_locks(json_loads(chosen["locks"], []),
+                                      selected_host)
+            # lock_templates 留住展开前的锁：provider 主机没拉起来时
+            # （requeue_unattached）要原样放回队列，展开是不可逆的。
+            self.conn.execute(
+                "UPDATE jobs SET status='running', started=?, worker=?, "
+                "host=?, locks=?, lock_templates=?, misses=0, "
+                "needs_reconcile=0 WHERE id=? AND status='queued'",
+                (now(), worker, selected_host, json_dumps(locks),
+                 chosen["locks"], chosen["id"]))
+            self._emit_locked(chosen["id"], "job.started")
             return self.job(chosen["id"])
 
     def request_cancel(self, job_id: str) -> dict | None:
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                job = self.conn.execute(
-                    "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if job is None:
-                    self.conn.execute("COMMIT")
-                    return None
-                self._cancel_locked(job_id, job["status"])
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            job = self.conn.execute(
+                "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None:
+                return None
+            self._cancel_locked(job_id, job["status"])
         return self.job(job_id)
 
     def _cancel_locked(self, job_id: str, status: str, error: str = "") -> None:
@@ -1275,14 +1274,8 @@ class Store:
         ``created`` 不变（排队位置不变），原因追加到 ``requeue_note``；发一条
         ``job.requeued`` 事件。
         """
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                outcome = self._requeue_locked(job_id, host, note)
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            outcome = self._requeue_locked(job_id, host, note)
         job = self.job(job_id) if outcome == REQUEUED else None
         return outcome, job
 
@@ -1339,34 +1332,26 @@ class Store:
         任务必须已被 provider 置为 running、属于 ``host``，且还没有别的执行器
         实例认领（worker 仍是预留占位）；同一实例重复 attach 视为幂等。
         """
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.conn.execute(
-                    "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if (row is None or row["status"] != RUNNING
-                        or row["host"] != host):
-                    self.conn.execute("COMMIT")
-                    return None
-                current = row["worker"] or ""
-                if current != worker and not current.startswith(PENDING_WORKER_PREFIX):
-                    self.conn.execute("COMMIT")
-                    return None
-                ts = now()
-                self.conn.execute(
-                    "UPDATE jobs SET worker=?, misses=0, needs_reconcile=0 "
-                    "WHERE id=?", (worker, job_id))
-                self.conn.execute(
-                    "UPDATE cloud_executions SET attached=COALESCE(attached, ?), "
-                    "last_seen=?, state=CASE WHEN state IN ('launching','launched') "
-                    "THEN 'attached' ELSE state END WHERE job_id=?",
-                    (ts, ts, job_id))
-                self.conn.execute("UPDATE hosts SET last_seen=? WHERE name=?",
-                                  (ts, host))
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.conn.execute(
+                "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if (row is None or row["status"] != RUNNING
+                    or row["host"] != host):
+                return None
+            current = row["worker"] or ""
+            if current != worker and not current.startswith(PENDING_WORKER_PREFIX):
+                return None
+            ts = now()
+            self.conn.execute(
+                "UPDATE jobs SET worker=?, misses=0, needs_reconcile=0 "
+                "WHERE id=?", (worker, job_id))
+            self.conn.execute(
+                "UPDATE cloud_executions SET attached=COALESCE(attached, ?), "
+                "last_seen=?, state=CASE WHEN state IN ('launching','launched') "
+                "THEN 'attached' ELSE state END WHERE job_id=?",
+                (ts, ts, job_id))
+            self.conn.execute("UPDATE hosts SET last_seen=? WHERE name=?",
+                              (ts, host))
         return self.job(job_id)
 
     def cloud_record_launch(self, job_id: str, host: str, *, cloud_job: str,
@@ -1431,26 +1416,20 @@ class Store:
         """排队超时没心跳的 hold 任务自动取消（不影响 running）。"""
         now_ts = now_ts or now()
         reaped: list[dict] = []
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self.conn.execute(
-                    "SELECT * FROM jobs WHERE status='queued' AND "
-                    "hold_seconds>0 AND "
-                    "COALESCE(last_hold, created) + hold_seconds <= ?",
-                    (now_ts,)).fetchall()
-                for row in rows:
-                    last = float(row["last_hold"] or row["created"])
-                    self._finish_locked(
-                        row["id"], "cancelled", -2,
-                        "queue hold expired: no heartbeat for "
-                        f"{int(now_ts - last)}s (hold {int(row['hold_seconds'])}s); "
-                        "cancelled to free the queue")
-                    reaped.append(row["id"])
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            rows = self.conn.execute(
+                "SELECT * FROM jobs WHERE status='queued' AND "
+                "hold_seconds>0 AND "
+                "COALESCE(last_hold, created) + hold_seconds <= ?",
+                (now_ts,)).fetchall()
+            for row in rows:
+                last = float(row["last_hold"] or row["created"])
+                self._finish_locked(
+                    row["id"], "cancelled", -2,
+                    "queue hold expired: no heartbeat for "
+                    f"{int(now_ts - last)}s (hold {int(row['hold_seconds'])}s); "
+                    "cancelled to free the queue")
+                reaped.append(row["id"])
         return [self.job(job_id) for job_id in reaped]
 
     def finish(self, job_id: str, *, status: str, exit_code: int | None,
@@ -1462,7 +1441,7 @@ class Store:
         这是内部原语（hub 自己的对账、测试）：执行器通过 HTTP 上报终态的入口是
         :meth:`finish_from_executor`，那里先判定归属与幂等，不覆盖已交付的结果。
         """
-        with self.lock:
+        with self._transaction():
             self._finish_locked(job_id, status, exit_code, error, cleanup_at,
                                 failure_cleanup_at)
         return self.job(job_id)
@@ -1470,13 +1449,13 @@ class Store:
     def finish_if_status(self, job_id: str, expected: tuple[str, ...], *,
                          status: str, exit_code: int | None, error: str = "",
                          cleanup_at: float | None = None) -> dict | None:
-        """只有任务当前状态仍在 ``expected`` 里才写终态（检查与更新在同一把锁里）。
+        """只有任务当前状态仍在 ``expected`` 里才写终态（检查与更新在同一个事务里）。
 
         给 provider 对账用：它读到的任务快照可能在慢速云 API 调用期间过期，
         执行器在此期间上报的终态不能被覆盖。没写（任务不存在或状态已变）
         返回 None。普通 :meth:`finish` 的语义不变。
         """
-        with self.lock:
+        with self._transaction():
             row = self.conn.execute(
                 "SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None or row["status"] not in expected:
@@ -1493,7 +1472,7 @@ class Store:
         """执行器上报终态：先判定归属与幂等，再决定写不写。
 
         返回 ``(outcome, job)``，outcome 是 :data:`FINISH_RECORDED` 等常量。
-        判定与写入在同一把锁里（与 :meth:`finish_if_status` 同理）：晚到的
+        判定与写入在同一个事务里（与 :meth:`finish_if_status` 同理）：晚到的
         结果不能覆盖已经交付给 agent / webhook 的终态，也不能把被重新排队的
         组任务改写完成。拒收一律不写：``status`` / ``exit_code`` /
         ``error`` / ``finished`` / 清理时间都保持原样。
@@ -1518,50 +1497,49 @@ class Store:
         执行器重启后由新实例替旧实例收尾时，要发旧实例的 worker（``.running``
         里记下的那个），不能拿新实例的 id 冒充。
         """
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.conn.execute(
-                    "SELECT status, host, worker, exit_code, cancel_requested "
-                    "FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if row is None:
-                    self.conn.execute("COMMIT")
-                    return FINISH_UNKNOWN, None
-                current = row["status"]
-                if row["cancel_requested"]:
-                    # 库里的终态早就是按取消优先写的，比之前先折算，重放才算
-                    # 同一个结果。
-                    wanted, wanted_exit, _ = cancel_precedence(
-                        status, exit_code, error)
-                else:
-                    wanted, wanted_exit = status, exit_code
-                claimed = row["worker"] or ""
-                if current in TERMINAL:
-                    same = (current == wanted
-                            and row["exit_code"] == wanted_exit)
-                    outcome = FINISH_DUPLICATE if same else FINISH_CONFLICT
-                elif current != RUNNING:
-                    outcome = FINISH_NOT_RUNNING
-                elif host and row["host"] != host:
-                    outcome = FINISH_OTHER_OWNER
-                elif (worker and claimed and not claimed.startswith(
-                        PENDING_WORKER_PREFIX) and claimed != worker):
-                    outcome = FINISH_OTHER_OWNER
-                else:
-                    self._finish_locked(job_id, status, exit_code, error,
-                                        cleanup_at, failure_cleanup_at)
-                    outcome = (FINISH_CANCELLED
-                               if (wanted, wanted_exit) != (status, exit_code)
-                               else FINISH_RECORDED)
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.conn.execute(
+                "SELECT status, host, worker, exit_code, cancel_requested "
+                "FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                return FINISH_UNKNOWN, None
+            current = row["status"]
+            if row["cancel_requested"]:
+                # 库里的终态早就是按取消优先写的，比之前先折算，重放才算
+                # 同一个结果。
+                wanted, wanted_exit, _ = cancel_precedence(
+                    status, exit_code, error)
+            else:
+                wanted, wanted_exit = status, exit_code
+            claimed = row["worker"] or ""
+            if current in TERMINAL:
+                same = (current == wanted
+                        and row["exit_code"] == wanted_exit)
+                outcome = FINISH_DUPLICATE if same else FINISH_CONFLICT
+            elif current != RUNNING:
+                outcome = FINISH_NOT_RUNNING
+            elif host and row["host"] != host:
+                outcome = FINISH_OTHER_OWNER
+            elif (worker and claimed and not claimed.startswith(
+                    PENDING_WORKER_PREFIX) and claimed != worker):
+                outcome = FINISH_OTHER_OWNER
+            else:
+                self._finish_locked(job_id, status, exit_code, error,
+                                    cleanup_at, failure_cleanup_at)
+                outcome = (FINISH_CANCELLED
+                           if (wanted, wanted_exit) != (status, exit_code)
+                           else FINISH_RECORDED)
         return outcome, self.job(job_id)
 
     def _finish_locked(self, job_id: str, status: str, exit_code: int | None,
                        error: str = "", cleanup_at: float | None = None,
                        failure_cleanup_at: float | None = None) -> None:
+        """写终态，并写 ``job.finished`` 事件和 webhook 投递。
+
+        调用方负责事务（:meth:`_transaction`），``self.lock`` 必须已持有。
+        三样要么一起写进去，要么都不写。事件只在第一次进入终态时写，所以终态
+        先单独提交的话，后面失败了重试也补不回来。
+        """
         previous = self.conn.execute(
             "SELECT status, cancel_requested, superseded_by FROM jobs WHERE id=?",
             (job_id,)).fetchone()
@@ -1858,37 +1836,31 @@ class Store:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT id FROM jobs WHERE cleanup_at IS NOT NULL AND cleanup_at<=? "
-                "AND purged=0 AND status IN ('succeeded','failed','cancelled',"
-                "'timeout','error') LIMIT ?", (now_ts, limit)).fetchall()
+                f"AND purged=0 AND status IN {_TERMINAL_SQL} LIMIT ?",
+                (now_ts, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def purge_job(self, job_id: str) -> list[str]:
         """删除一个任务的日志/采样/产物记录与 bundle 行，返回要删的文件路径。"""
         files: list[str] = []
-        with self.lock:
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self.conn.execute(
-                    "SELECT stored FROM artifacts WHERE job_id=?", (job_id,)).fetchall()
-                files.extend(row["stored"] for row in rows)
-                bundle = self.conn.execute(
-                    "SELECT b.path FROM bundles b JOIN jobs j ON j.bundle_id=b.id "
-                    "WHERE j.id=?", (job_id,)).fetchone()
-                if bundle:
-                    files.append(bundle["path"])
-                self.conn.execute("DELETE FROM logs WHERE job_id=?", (job_id,))
-                self.conn.execute("DELETE FROM samples WHERE job_id=?", (job_id,))
-                self.conn.execute("DELETE FROM artifacts WHERE job_id=?", (job_id,))
-                # 兼容两种关联写法：bundle 行上的 job_id，或 jobs.bundle_id。
-                self.conn.execute(
-                    "DELETE FROM bundles WHERE job_id=? OR id=("
-                    "SELECT bundle_id FROM jobs WHERE id=?)", (job_id, job_id))
-                self.conn.execute(
-                    "UPDATE jobs SET purged=1, cleanup_at=NULL WHERE id=?", (job_id,))
-                self.conn.execute("COMMIT")
-            except Exception:
-                self.conn.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            rows = self.conn.execute(
+                "SELECT stored FROM artifacts WHERE job_id=?", (job_id,)).fetchall()
+            files.extend(row["stored"] for row in rows)
+            bundle = self.conn.execute(
+                "SELECT b.path FROM bundles b JOIN jobs j ON j.bundle_id=b.id "
+                "WHERE j.id=?", (job_id,)).fetchone()
+            if bundle:
+                files.append(bundle["path"])
+            self.conn.execute("DELETE FROM logs WHERE job_id=?", (job_id,))
+            self.conn.execute("DELETE FROM samples WHERE job_id=?", (job_id,))
+            self.conn.execute("DELETE FROM artifacts WHERE job_id=?", (job_id,))
+            # 兼容两种关联写法：bundle 行上的 job_id，或 jobs.bundle_id。
+            self.conn.execute(
+                "DELETE FROM bundles WHERE job_id=? OR id=("
+                "SELECT bundle_id FROM jobs WHERE id=?)", (job_id, job_id))
+            self.conn.execute(
+                "UPDATE jobs SET purged=1, cleanup_at=NULL WHERE id=?", (job_id,))
         return files
 
     def purge_orphan_bundles(self, now_ts: float, max_age: float = 86400) -> list[str]:

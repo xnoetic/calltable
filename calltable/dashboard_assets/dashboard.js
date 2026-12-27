@@ -212,12 +212,16 @@
     return Math.floor(new Date().setHours(0, 0, 0, 0) / 1000);
   }
 
+  // 终态列表和 calltable/states.py 一致（tests/test_states.py 检查）。
+  const FAILURES = ['failed', 'timeout', 'error'];
+  const TERMINAL = ['succeeded', ...FAILURES, 'cancelled'];
+
   function isFailure(status) {
-    return status === 'failed' || status === 'timeout' || status === 'error';
+    return FAILURES.includes(status);
   }
 
   function isTerminal(status) {
-    return status === 'succeeded' || isFailure(status) || status === 'cancelled';
+    return TERMINAL.includes(status);
   }
 
   const STATUS = {
