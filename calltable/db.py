@@ -1566,7 +1566,8 @@ class Store:
             status, exit_code, error = cancel_precedence(status, exit_code, error)
             if previous["superseded_by"]:
                 note = superseded_note(previous["superseded_by"])
-                error = f"{note}; {error}" if error else note
+                if not error.startswith(note):
+                    error = f"{note}; {error}" if error else note
         if status != "succeeded" and failure_cleanup_at is not None:
             cleanup_at = failure_cleanup_at
         # 调用方没给清理时间（hub 自己结算：心跳对账、主机失联、hold 过期）且

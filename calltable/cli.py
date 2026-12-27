@@ -20,7 +20,7 @@ from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
 from .profiles import find_profile, load_profiles, resolve_job, resolve_host
 from .seed import SeedError, mirror_root_for, seed as seed_mirror
-from .util import (format_job_context, host_status_label, human_bytes,
+from .util import (KEY_RE, format_job_context, host_status_label, human_bytes,
                    human_duration, parse_duration, validate_job_metadata)
 from .webhooks import validate_url
 
@@ -623,6 +623,9 @@ def _supersede_options(args) -> tuple[str, str]:
         if mode:
             raise ValueError("--supersede requires --supersede-key")
         return "", ""
+    if not KEY_RE.fullmatch(key):
+        raise ValueError(
+            "--supersede-key must be 1-200 characters of A-Z a-z 0-9 . _ : -")
     return key, mode or "queued"
 
 

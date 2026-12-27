@@ -34,7 +34,7 @@ from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
                  TERMINAL, IdempotencyConflict, Store)
 from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
-from .util import (MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
+from .util import (KEY_RE, MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
                    artifact_pattern_problem, iso, json_dumps, now,
                    parse_duration, validate_job_metadata, valid_project_name,
                    version_tuple)
@@ -58,7 +58,7 @@ UPLOAD_SLOTS = 2
 #: 单任务最多几个 webhook（防止误提交一个巨大的列表）。
 MAX_JOB_WEBHOOKS = 10
 #: 幂等 key 和 supersede key 的合法字符与长度。
-IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+IDEMPOTENCY_RE = KEY_RE
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                 "idempotency", "queue_hold", "exec_attach", "cloudrun",
@@ -654,9 +654,18 @@ class Hub:
     @staticmethod
     def _job_supersede(body: dict) -> dict | None:
         """``supersede_key`` + ``supersede``（queued / all）；没给 key 返回 None。"""
-        key = str(body.get("supersede_key") or "").strip()
-        mode = str(body.get("supersede") or "").strip()
+        raw_key = body.get("supersede_key")
+        raw_mode = body.get("supersede")
+        if raw_key is not None and not isinstance(raw_key, str):
+            raise ValueError("supersede_key must be a string")
+        if raw_mode is not None and not isinstance(raw_mode, str):
+            raise ValueError("supersede must be a string")
+        key = (raw_key or "").strip()
+        mode = (raw_mode or "").strip()
         if not key:
+            if raw_key is not None and raw_key != "":
+                raise ValueError(
+                    "supersede key must be 1-200 characters of A-Z a-z 0-9 . _ : -")
             if mode:
                 raise ValueError("supersede requires supersede_key")
             return None

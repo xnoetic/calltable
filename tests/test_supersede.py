@@ -194,8 +194,14 @@ class SupersedeHubTests(unittest.TestCase):
 
     def test_bad_values_are_rejected_before_anything_is_cancelled(self):
         old = self._submit(supersede_key="k")
-        for extra in ({"supersede_key": "has space"}, {"supersede": "all"},
-                      {"supersede_key": "k", "supersede": "running"}):
+        for extra in ({"supersede_key": "has space"},
+                      {"supersede_key": "feat/slash"},
+                      {"supersede_key": "   "},
+                      {"supersede_key": True},
+                      {"supersede_key": 123},
+                      {"supersede": "all"},
+                      {"supersede_key": "k", "supersede": "running"},
+                      {"supersede_key": "k", "supersede": True}):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self._submit(**extra)
         self.assertEqual(self.hub.store.job(old["id"])["status"], "queued")
@@ -210,6 +216,10 @@ class SupersedeCliTests(unittest.TestCase):
         self.assertEqual(parse(Namespace(supersede_key="k", supersede="all")),
                          ("k", "all"))
         for args in (Namespace(supersede_key="", supersede=None),
+                     Namespace(supersede_key="   ", supersede=None),
+                     Namespace(supersede_key="feat/branch", supersede=None),
+                     Namespace(supersede_key="has space", supersede=None),
+                     Namespace(supersede_key="k" * 201, supersede=None),
                      Namespace(supersede_key=None, supersede="all")):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 parse(args)

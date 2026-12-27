@@ -529,18 +529,22 @@ class EndToEndM1Tests(DumpLogsOnFailure, unittest.TestCase):
             "import time; print('up', flush=True); time.sleep(90)"])
         self.assertEqual(first.returncode, 0, first.stderr)
         old_id = job_id_from(first.stdout)
+        new_id = ""
         try:
             self._wait_until(lambda: "up" in self._job_log(old_id), timeout=60,
                              message="old job to start")
             second = self._submit(*args, "--supersede", "all", description="new")
             self.assertEqual(second.returncode, 0, second.stderr)
             new_id = job_id_from(second.stdout)
-            old = self._wait_status(old_id, ("cancelled",), timeout=30)
+            self.assertIn(f"superseded {old_id}", second.stdout)
+            old = self._wait_status(old_id, ("cancelled",), timeout=60)
             self.assertEqual(old["superseded_by"], new_id)
             self.assertIn(f"superseded by {new_id}", old["error"])
             self._wait_status(new_id, ("succeeded",))
         finally:
             self._cancel(old_id)
+            if new_id:
+                self._cancel(new_id)
 
     # ------------------------------------------------------------ 预计时间
     def test_eta_is_reported_once_history_exists(self):

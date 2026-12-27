@@ -124,6 +124,8 @@ def default_submitter() -> str:
 
 #: 项目名统一格式（I4）：字母数字开头，可含 . _ -，最长 64。
 PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+#: 幂等 key 和 supersede key 的合法字符与长度（hub 与 CLI 共用）。
+KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 
 
 def valid_project_name(name: str) -> bool:
