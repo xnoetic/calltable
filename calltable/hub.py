@@ -137,13 +137,13 @@ class Hub:
         for group, members in config.groups.items():
             for member in members:
                 if member not in config.hosts:
-                    self._warn(f"group {group} lists {member}, but it is not in "
+                    self.warn(f"group {group} lists {member}, but it is not in "
                                "hosts; it will never receive jobs")
             providers = [member for member in members
                          if member in config.hosts
                          and config.hosts[member].provider == "cloudrun"]
             if len(providers) > 1:
-                self._warn(f"group {group} lists several cloudrun hosts "
+                self.warn(f"group {group} lists several cloudrun hosts "
                            f"({', '.join(providers)}); a job keeps only the first "
                            "one its project has a profile for")
         # hub 重启：遗留 running 任务进入「待对账」，由心跳或超时回收。
@@ -157,10 +157,10 @@ class Hub:
             self.cloudrun = Provisioner(self, api=cloudrun_api)
         for name, spec in config.hosts.items():
             if spec.provider not in ("static", "cloudrun"):
-                self._warn(f"host {name} has unknown provider {spec.provider!r}; "
+                self.warn(f"host {name} has unknown provider {spec.provider!r}; "
                            "it is treated as a static host")
         if self.config.webhook_urls and not self.config.webhook_secret:
-            self._warn("webhook_urls is configured but webhook_secret is empty; "
+            self.warn("webhook_urls is configured but webhook_secret is empty; "
                        "webhooks are disabled until a signing secret is set")
 
     # ------------------------------------------------------------ 生命周期
@@ -199,7 +199,7 @@ class Hub:
         """按配置后台拉取只读上游的 main，让客户端增量只剩自己的改动。"""
         for project, url in self.config.upstreams.items():
             if not valid_project_name(project):
-                self._warn(f"upstream {project}: invalid project name")
+                self.warn(f"upstream {project}: invalid project name")
                 continue
             threading.Thread(target=self._upstream_loop, args=(project, url),
                              daemon=True,
@@ -290,13 +290,19 @@ class Hub:
         self.store.prune_idempotency(self.config.idempotency_window_seconds)
         self.store.checkpoint()
 
+    @property
+    def stopping(self) -> bool:
+        """hub 正在关闭（``close()`` 已经开始）：常驻循环和长连接据此收尾。"""
+        return self._stop.is_set()
+
     def _prune_keep_refs(self) -> None:
         cutoff = now() - self.keep_ref_seconds
         for mirror in self.mirror_dir.glob("*.git"):
             try:
                 gitops.prune_keep_refs(mirror, cutoff)
-            except Exception:
-                pass
+            except Exception as exc:  # 一个镜像坏了不影响后面的
+                print(f"[hub] prune keep refs of {mirror.name} failed: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
 
     @staticmethod
     def _unlink(paths: list[str]) -> None:
@@ -416,7 +422,7 @@ class Hub:
                          < version_tuple(RULES_CLIENT_VERSION))
         if legacy_client:
             if body.get("slot") or locks or timeout_value is not None:
-                self._warn(f"legacy client {client_version or '(unknown)'} "
+                self.warn(f"legacy client {client_version or '(unknown)'} "
                            "sent slot/locks/timeout; ignoring them and "
                            "applying the profile rules instead")
             locks = []
@@ -765,7 +771,7 @@ class Hub:
             raise ValueError("host and worker are required")
         spec = self.config.hosts.get(host)
         if spec is None:
-            self._warn(f"host {host} is not configured; it will get 0 slots")
+            self.warn(f"host {host} is not configured; it will get 0 slots")
         reaped = self.store.heartbeat(
             host, worker, running, os_name, version, system=system,
             ephemeral=bool(spec is not None and spec.ephemeral))
@@ -775,12 +781,12 @@ class Hub:
         spec = self.config.hosts.get(host)
         if spec is not None and spec.ephemeral:
             # provider 主机的任务由 hub 预留，执行器只能 attach 指定任务。
-            self._warn(f"host {host} uses provider {spec.provider!r}; executors "
+            self.warn(f"host {host} uses provider {spec.provider!r}; executors "
                        "must use `exec --once --job-id`, refusing plain claim")
             return None
         limits = spec.slots if spec else {}
         if not limits:
-            self._warn(f"host {host} has no slots configured; refusing to dispatch "
+            self.warn(f"host {host} has no slots configured; refusing to dispatch "
                        "(limits are 0)")
             return None
         job = self.store.claim(host, worker)
@@ -798,7 +804,8 @@ class Hub:
             return None
         return self._exec_payload(job)
 
-    def _warn(self, message: str) -> None:
+    def warn(self, message: str) -> None:
+        """往 hub 日志写一条告警；同样的内容只写一次。"""
         if message in self._warned:
             return
         self._warned.add(message)
@@ -937,6 +944,16 @@ def profile_to_dict(profile: Profile | None, command: list[str] | None = None) -
 
 # ------------------------------------------------------------------ HTTP
 
+class QueryError(Exception):
+    """查询参数不合规：回 400。"""
+
+
+#: ``limit`` 的上限。只为挡住 SQLite / git 收不下的数，不是分页大小。
+MAX_QUERY_LIMIT = 2 ** 31 - 1
+#: 字节偏移的上限（SQLite 的 64 位整数）。
+MAX_QUERY_OFFSET = 2 ** 63 - 1
+
+
 class BodyError(Exception):
     """请求体不合规或没读完；``status`` 是要回的 HTTP 状态码。
 
@@ -1067,6 +1084,18 @@ class Handler(BaseHTTPRequestHandler):
         """唯一允许 query token 的端点：GET 产物下载（A9）。"""
         token = (self.query.get("token") or [""])[0]
         return token == self.hub.config.token_value
+
+    def _query_int(self, name: str, default: int, *, maximum: int) -> int:
+        """查询参数里的非负整数；没传或为空用 ``default``，不合规抛 400。"""
+        raw = (self.query.get(name) or [""])[0].strip()
+        if not raw:
+            return default
+        # 先看长度：Python 拒绝转换过长的数字串，报错内容也不适合给客户端。
+        if re.fullmatch(r"\+?[0-9]{1,19}", raw):
+            value = int(raw)
+            if value <= maximum:
+                return value
+        raise QueryError(f"{name} must be an integer between 0 and {maximum}")
 
     # ---- 请求体 -----------------------------------------------------
     def _declared_length(self) -> int:
@@ -1249,7 +1278,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "hosts": self.hub.hosts_view()})
             if path == "/api/jobs":
                 status = (self.query.get("status") or [None])[0]
-                limit = int((self.query.get("limit") or ["100"])[0])
+                limit = self._query_int("limit", 100,
+                                        maximum=MAX_QUERY_LIMIT)
                 jobs = self.hub.store.jobs(status, limit)
                 return self._json(200, {"jobs": self.hub.with_queue_info(jobs)})
 
@@ -1259,7 +1289,8 @@ class Handler(BaseHTTPRequestHandler):
 
             match = re.fullmatch(r"/api/jobs/([^/]+)/logs", path)
             if match:
-                offset = int((self.query.get("offset") or ["0"])[0])
+                offset = self._query_int("offset", 0,
+                                         maximum=MAX_QUERY_OFFSET)
                 data, next_offset = self.hub.store.read_logs(match.group(1), offset)
                 return self._send(200, data, ctype="application/octet-stream",
                                   headers={"X-Calltable-Next": str(next_offset)})
@@ -1303,10 +1334,10 @@ class Handler(BaseHTTPRequestHandler):
                 project = match.group(1)
                 if not valid_project_name(project):
                     return self._error(400, "invalid project name")
+                limit = self._query_int("limit", 500, maximum=MAX_QUERY_LIMIT)
                 mirror = self.hub.mirror_dir / f"{project}.git"
                 commits = []
                 if (mirror / "HEAD").exists():
-                    limit = int((self.query.get("limit") or ["500"])[0])
                     out = gitops.git(["-C", str(mirror), "rev-list",
                                       f"--max-count={limit}", "--all"], check=False)
                     commits = [line for line in out.stdout.splitlines() if line]
@@ -1315,6 +1346,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "not found")
         except BodyError as exc:
             return self._fail(exc.status, str(exc))
+        except QueryError as exc:
+            return self._fail(400, str(exc))
         except (ConnectionError, TimeoutError):
             # 响应写到一半对端断开或不收了：没法再回错误，关连接了事。
             self.close_connection = True
@@ -1417,7 +1450,7 @@ class Handler(BaseHTTPRequestHandler):
             self._sse_write("retry: 1000\n\n")
             heartbeat = self.hub.config.event_heartbeat_seconds
             last_write = time.time()
-            while not self.hub._stop.is_set():
+            while not self.hub.stopping:
                 if self._client_gone():
                     break
                 events = self.hub.store.events_after(after, job_filter, limit=200)
@@ -1579,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "not found")
         except BodyError as exc:
             return self._fail(exc.status, str(exc))
-        except ValueError as exc:
+        except (QueryError, ValueError) as exc:
             return self._fail(400, str(exc))
         except (ConnectionError, TimeoutError):
             # 响应写到一半对端断开或不收了：没法再回错误，关连接了事。
@@ -1697,10 +1730,7 @@ class Handler(BaseHTTPRequestHandler):
         upload_id = (self.query.get("upload_id") or [""])[0]
         if not re.fullmatch(r"[0-9a-f]{32}", upload_id):
             return self._error(400, "upload_id is required")
-        try:
-            offset = int((self.query.get("offset") or ["0"])[0])
-        except ValueError:
-            return self._error(400, "bad offset")
+        offset = self._query_int("offset", 0, maximum=MAX_QUERY_OFFSET)
         if not self._acquire_upload():
             return
         target = self.hub.upload_dir / f"{upload_id}.part"
@@ -1721,6 +1751,28 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.hub.upload_slots.release()
 
+    def _register_bundle(self, project: str, target: Path):
+        """登记一份已经收全的 bundle 并回执；两种上传方式共用。
+
+        bundle 本身不合格 → 400，重传同一份也没用。其他失败是 hub 这边的事
+        （磁盘、数据库、镜像）→ 500，并在日志里留下原因。两种情况都不留文件。
+        """
+        try:
+            result = self.hub.register_bundle(project, target,
+                                              target.stat().st_size)
+        except Exception as exc:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if isinstance(exc, gitops.BundleError):
+                return self._error(400, f"bundle rejected: {exc}")
+            print(f"[hub] bundle {target.stem} of {project} not registered: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+            return self._error(
+                500, f"bundle not registered: {type(exc).__name__}: {exc}")
+        return self._json(200, result)
+
     def _finalize_bundle(self, project: str):
         if not valid_project_name(project):
             return self._error(400, "invalid project name")
@@ -1733,13 +1785,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, "upload not found")
         target = self.hub.bundles / f"{upload_id}.bundle"
         part.replace(target)
-        try:
-            result = self.hub.register_bundle(project, target,
-                                              target.stat().st_size)
-        except Exception as exc:
-            target.unlink(missing_ok=True)
-            return self._error(400, f"bundle rejected: {exc}")
-        return self._json(200, result)
+        return self._register_bundle(project, target)
 
     def _receive_bundle(self, project: str):
         if not valid_project_name(project):
@@ -1749,12 +1795,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             bundle_id = uuid.uuid4().hex
             target = self.hub.bundles / f"{bundle_id}.bundle"
-            size = self._save_body(target, MAX_BUNDLE)
-            try:
-                return self._json(200, self.hub.register_bundle(project, target, size))
-            except Exception as exc:
-                target.unlink(missing_ok=True)
-                return self._error(400, f"bundle rejected: {exc}")
+            self._save_body(target, MAX_BUNDLE)
+            return self._register_bundle(project, target)
         finally:
             self.hub.upload_slots.release()
 

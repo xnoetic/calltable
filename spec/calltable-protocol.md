@@ -86,6 +86,20 @@ client resumes from the `received` count as usual. On
 (§2.1): `400` for an incomplete body and `408` are transport errors that a
 retry can fix.
 
+### 1.2 Query integers and bundle errors
+
+Integer query parameters (`limit` on `GET /api/jobs` and
+`GET /api/projects/<p>/commits`, `offset` on `GET /api/jobs/<id>/logs` and
+`POST /api/projects/<p>/bundle/part`) are non-negative decimal integers. A
+missing or empty value means the default; anything else, including a negative or
+too large number, is answered with `400`.
+
+`POST /api/projects/<p>/bundle` and `.../bundle/finalize` answer `400`
+(`bundle rejected: …`) only when the uploaded bundle itself is unusable: not a
+bundle, missing prerequisite commits, or corrupt. A failure on the hub side
+(disk, database, mirror) is `500` (`bundle not registered: …`) and is logged. In
+both cases the uploaded file is removed, so the client has to upload it again.
+
 ## 2. Job state machine
 
 ```

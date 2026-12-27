@@ -43,6 +43,24 @@ class GitError(RuntimeError):
         self.stderr = stderr
 
 
+class BundleError(GitError):
+    """上传的 bundle 本身不合格（不是 bundle、缺前置提交、内容损坏）。"""
+
+
+#: git 报错里说明「问题在本机」的字样：磁盘、权限、资源、镜像仓库本身。
+_LOCAL_GIT_TROUBLE = (
+    "no space left", "quota exceeded", "permission denied",
+    "insufficient permission", "operation not permitted",
+    "read-only file system", "input/output error", "too many open files",
+    "cannot allocate memory", "out of memory", "unable to create",
+    "cannot lock ref", "not a git repository", "cannot fork",
+    "resource temporarily unavailable",
+)
+#: 包数据解不开时 git 的字样（``bundle verify`` 只看头部和前置提交，查不出来）。
+_BAD_PACK = ("index-pack", "pack signature", "inflate", "early eof",
+             "unresolved delta", "invalid object", "bad object")
+
+
 #: 跨平台一致性：不让 autocrlf 改写 blob，长路径在 Windows 上可用。
 GIT_CONFIG_OPTS = ["-c", "core.autocrlf=false", "-c", "core.longpaths=true",
                    "-c", "core.quotepath=false"]
@@ -456,10 +474,10 @@ def have_commits(mirror: str | Path, shas: list[str]) -> list[str]:
 
 
 def keep_refs(mirror: str | Path) -> list[dict]:
-    """列出 refs/calltable/keep/*，带提交时间（unix 秒）。"""
+    """列出 refs/calltable/keep/*，带提交时间（unix 秒）。读不了抛 GitError。"""
     proc = git(["-C", str(mirror), "for-each-ref",
                 "--format=%(refname) %(objectname) %(committerdate:unix)",
-                "refs/calltable/keep/"], check=False)
+                "refs/calltable/keep/"])
     result = []
     for line in proc.stdout.splitlines():
         parts = line.split()
@@ -473,14 +491,52 @@ def keep_refs(mirror: str | Path) -> list[dict]:
 
 
 def prune_keep_refs(mirror: str | Path, older_than: float) -> int:
+    """删掉早于 ``older_than`` 的 keep ref，返回删掉的个数。
+
+    个别 ref 删不掉时先把其余的删完，最后抛 GitError 说明第一个原因。
+    """
     removed = 0
+    errors: list[GitError] = []
     with mirror_lock(mirror):
         for entry in keep_refs(mirror):
             if entry["committed"] < older_than:
-                git(["-C", str(mirror), "update-ref", "-d", entry["ref"]],
-                    check=False)
-                removed += 1
+                try:
+                    git(["-C", str(mirror), "update-ref", "-d", entry["ref"]])
+                    removed += 1
+                except GitError as exc:
+                    errors.append(exc)
+    if errors:
+        raise GitError(f"{len(errors)} keep ref(s) not deleted "
+                       f"({removed} deleted); first error: {errors[0]}",
+                       errors[0].stdout, errors[0].stderr)
     return removed
+
+
+def _fetch_bundle(mirror: Path, bundle: str | Path) -> None:
+    """把 bundle 收进镜像；是 bundle 的错抛 :class:`BundleError`，其余 GitError。
+
+    分不清时算本机的问题：说成「bundle 不合格」会让人去查一份好的 bundle。
+    """
+    # 要按报错内容判断，固定成英文。
+    env = {"LC_ALL": "C", "LANGUAGE": ""}
+    try:
+        git(["-C", str(mirror), "fetch", "--no-tags", str(bundle),
+             "+refs/*:refs/mirror/*"], env=env)
+    except GitError as exc:
+        text = exc.stderr.lower()
+        if any(sign in text for sign in _LOCAL_GIT_TROUBLE):
+            raise
+        # 文件已经不在 / 读不了（OSError）同样不是 bundle 的错。
+        with open(bundle, "rb"):
+            pass
+        verify = git(["-C", str(mirror), "bundle", "verify", str(bundle)],
+                     env=env, check=False)
+        detail = verify.stderr.lower()
+        if any(sign in detail for sign in _LOCAL_GIT_TROUBLE):
+            raise
+        if verify.returncode != 0 or any(sign in text for sign in _BAD_PACK):
+            raise BundleError(str(exc), exc.stdout, exc.stderr) from exc
+        raise
 
 
 def ingest_bundle(mirror: str | Path, bundle: str | Path) -> list[dict]:
@@ -492,8 +548,7 @@ def ingest_bundle(mirror: str | Path, bundle: str | Path) -> list[dict]:
     """
     with mirror_lock(mirror):
         mirror = ensure_mirror(mirror)
-        git(["-C", str(mirror), "fetch", "--no-tags", str(bundle),
-             "+refs/*:refs/mirror/*"])
+        _fetch_bundle(mirror, bundle)
         heads = git(["-C", str(mirror), "for-each-ref",
                      "--format=%(refname) %(objectname)", "refs/mirror/"]).stdout
         kept: list[dict] = []

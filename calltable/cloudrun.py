@@ -683,7 +683,7 @@ class Provisioner:
                 self.settings[name] = CloudRunSettings.from_host(
                     name, spec.provider_config, hub_url=hub.config.public_url)
             except ValueError as exc:
-                hub._warn(f"cloudrun host {name} disabled: {exc}")
+                hub.warn(f"cloudrun host {name} disabled: {exc}")
 
     @property
     def hosts(self) -> list[str]:
@@ -800,7 +800,7 @@ class Provisioner:
     # ---- 主循环
     def _closing(self) -> bool:
         """hub 正在关闭：这一轮不再发起新的 gcloud 调用，剩下的留给下次启动。"""
-        return self.hub._stop.is_set()
+        return self.hub.stopping
 
     def tick(self) -> None:
         with self._lock:
