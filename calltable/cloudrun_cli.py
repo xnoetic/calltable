@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .cloudrun import (BAKED_MIRROR_ROOT, PROVIDER, CloudRunSettings,
                        GitRelay, project_image, sanitize_name)
+from .client import client_for
 from .config import Config
 from .profiles import find_profile, load_profiles
 from .util import iso, valid_project_name
@@ -312,8 +313,7 @@ def cmd_cloudrun(config: Config, args) -> int:
     action = args.cloudrun_action
     try:
         if action == "status":
-            from .cli import _client
-            data = _client(config, args).get_json("/api/cloudrun") or {}
+            data = client_for(config, args).get_json("/api/cloudrun") or {}
             hosts = data.get("hosts") or {}
             if not hosts:
                 print("no cloudrun hosts on this hub")

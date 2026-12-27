@@ -257,3 +257,10 @@ class HubClient:
                 time.sleep(min(2 ** attempt, 15))
         raise last_error or HubError(f"GET {path} -> download failed")
 
+
+def client_for(config, args) -> HubClient:
+    """按命令行参数和配置建客户端：``--hub`` / ``--token`` 优先，没给用配置里的。
+
+    ``config.token_value`` 自己再决定 ``CALLTABLE_TOKEN`` 与配置文件谁优先。
+    """
+    return HubClient(args.hub or config.hub_url, args.token or config.token_value)

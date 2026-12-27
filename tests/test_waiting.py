@@ -630,7 +630,7 @@ class CliWaitRetryTests(unittest.TestCase):
 
         client = Missing()
         args = mock.Mock(id="job-gone", until="done", timeout="10s")
-        with mock.patch.object(cli, "_client", return_value=client), \
+        with mock.patch.object(cli, "client_for", return_value=client), \
                 mock.patch.object(cli, "WAIT_RETRY_BASE", 0.05), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
@@ -662,7 +662,7 @@ class CliWaitRetryTests(unittest.TestCase):
 
         client = Restarting()
         args = mock.Mock(id="job-1", until="done", timeout="10s")
-        with mock.patch.object(cli, "_client", return_value=client), \
+        with mock.patch.object(cli, "client_for", return_value=client), \
                 mock.patch.object(cli, "WAIT_RETRY_BASE", 0.05), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -825,7 +825,7 @@ class CliWaitScheduleTests(unittest.TestCase):
         args = mock.Mock(id="job-1", until="done", timeout=None)
         started = clock.time()
         with self._quiet(clock), \
-                mock.patch.object(cli, "_client", return_value=client):
+                mock.patch.object(cli, "client_for", return_value=client):
             code = cli.cmd_wait(None, args)
         elapsed = clock.time() - started
         self.assertEqual(code, cli.EXIT_WAIT_TIMEOUT)
@@ -854,7 +854,7 @@ class CliWaitScheduleTests(unittest.TestCase):
         args = mock.Mock(id="job-1", until="done", timeout=None)
         started = clock.time()
         with self._quiet(clock), \
-                mock.patch.object(cli, "_client", return_value=client):
+                mock.patch.object(cli, "client_for", return_value=client):
             code = cli.cmd_wait(None, args)
         elapsed = clock.time() - started
         self.assertEqual(code, 1)

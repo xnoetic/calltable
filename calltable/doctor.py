@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -123,20 +122,13 @@ def tailscale_status(exe: str) -> dict:
     return parse_tailscale_status(proc.stdout)
 
 
-def _version_tuple(text: str) -> tuple[int, ...]:
-    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
-    if not match:
-        return ()
-    return tuple(int(part) for part in match.groups() if part is not None)
-
-
 def git_version() -> tuple[int, ...]:
     try:
         proc = subprocess.run(["git", "--version"], capture_output=True,
                               text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ()
-    return _version_tuple(proc.stdout) if proc.returncode == 0 else ()
+    return version_tuple(proc.stdout) if proc.returncode == 0 else ()
 
 
 def hub_health(hub_url: str, timeout: float = 5.0) -> tuple[bool, str, str]:

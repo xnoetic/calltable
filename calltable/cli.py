@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import __version__, changes, gitops, repoconf
-from .client import HubClient, HubError
+from .client import HubClient, HubError, client_for
 from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
 from .profiles import find_profile, load_profiles, resolve_job, resolve_host
@@ -90,15 +90,6 @@ def _fmt_time(ts) -> str:
     return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
 
 
-def _fmt_mem(n) -> str:
-    n = int(n or 0)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
-        n /= 1024
-    return f"{n:.1f}TB"
-
-
 def _job_line(job: dict) -> str:
     dur = (job.get("finished") or time.time()) - job["started"] if job.get("started") else None
     exit_code = job.get("exit_code")
@@ -112,7 +103,7 @@ def _job_line(job: dict) -> str:
             f"{job['status']:<10}{tail:<6} {human_duration(dur):>8} "
             f"cpu={job.get('cpu_total_sec', 0):.1f}s/"
             f"{(job.get('cpu_peak_cores', 0)):.2f}c "
-            f"mem={_fmt_mem(job.get('mem_peak'))} "
+            f"mem={human_bytes(job.get('mem_peak'))} "
             f"{('[' + job['agent'] + '] ') if job.get('agent') else ''}"
             f"{format_job_context(job)}{queue}")
 
@@ -301,7 +292,7 @@ def cmd_run(config: Config, args) -> int:
         return 2
     agent = (args.agent or os.environ.get("CALLTABLE_AGENT", "") or "").strip()
 
-    client = HubClient(args.hub or config.hub_url, args.token or config.token_value)
+    client = client_for(config, args)
     # 组名展开成成员列表，用首个（最高优先级）成员的 profile 作为默认值。
     try:
         groups = client.get_json("/api/groups").get("groups", {})
@@ -896,7 +887,7 @@ def _exit_code(job: dict) -> int:
 # ------------------------------------------------------------------ 其他命令
 
 def cmd_ls(config: Config, args) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     params = {"limit": args.limit}
     if args.running:
         params["status"] = "running"
@@ -915,7 +906,7 @@ def cmd_ls(config: Config, args) -> int:
 
 
 def cmd_show(config: Config, args) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     job = client.get_json(f"/api/jobs/{args.id}")
     if args.json:
         print(json.dumps(job, ensure_ascii=False, indent=2))
@@ -964,7 +955,7 @@ def cmd_show(config: Config, args) -> int:
         print(f"duration  {human_duration(end - job['started'])}")
     print(f"peak      cpu={job.get('cpu_total_sec', 0):.3f}s "
           f"({job.get('cpu_peak_cores', 0):.2f} cores) "
-          f"mem={_fmt_mem(job.get('mem_peak'))}")
+          f"mem={human_bytes(job.get('mem_peak'))}")
     if job.get("requeue_note"):
         print(f"requeued  {job['requeue_note']}")
     if job.get("error"):
@@ -985,14 +976,14 @@ def cmd_show(config: Config, args) -> int:
     if artifacts:
         print("artifacts")
         for art in artifacts:
-            print(f"  {art['name']}  {_fmt_mem(art['size'])}  "
+            print(f"  {art['name']}  {human_bytes(art['size'])}  "
                   f"sha256={art['sha256'][:16]}…")
     return 0
 
 
 def cmd_apply(config: Config, args) -> int:
     """取回 ``--capture-diff`` 捕获的改动，应用到工作区或一个新分支。"""
-    client = _client(config, args)
+    client = client_for(config, args)
     job = client.get_json(f"/api/jobs/{args.id}")
     try:
         artifact = _captured_changes(job)
@@ -1066,7 +1057,7 @@ def _apply_changes(args, job: dict, patch: Path, header: dict) -> int:
 
 
 def cmd_logs(config: Config, args) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     offset = int(args.offset or 0)
     while True:
         job = client.get_json(f"/api/jobs/{args.id}")
@@ -1100,7 +1091,7 @@ def cmd_seed(config: Config, args) -> int:
 
 def cmd_wait(config: Config, args) -> int:
     """等一个任务：长轮询到 started/done，并以任务的退出码退出。"""
-    client = _client(config, args)
+    client = client_for(config, args)
     job = None
     try:
         job = client.get_json(f"/api/jobs/{args.id}")
@@ -1191,7 +1182,7 @@ def cmd_self_update(config: Config | None, args) -> int:
 
 
 def cmd_cancel(config: Config, args) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     job = client.post_json(f"/api/jobs/{args.id}/cancel", {})
     print(f"{job['id']} {job['status']}"
           + (" (cancel requested)" if job.get("cancel_requested") else ""))
@@ -1199,7 +1190,7 @@ def cmd_cancel(config: Config, args) -> int:
 
 
 def cmd_hosts(config: Config, args) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     state = client.get_json("/api/state")
     if args.json:
         print(json.dumps(state, ensure_ascii=False, indent=2))
@@ -1271,7 +1262,7 @@ def cmd_hosts(config: Config, args) -> int:
 
 
 def _set_drain(config: Config, args, drain: bool) -> int:
-    client = _client(config, args)
+    client = client_for(config, args)
     host = client.post_json(f"/api/hosts/{args.host}/drain", {"drain": drain})
     state = "drained" if host.get("draining") else "active"
     running = len(host.get("running") or [])
@@ -1295,10 +1286,6 @@ def cmd_dashboard(config: Config, args) -> int:
     url = (args.hub or config.hub_url).rstrip("/")
     print(f"{url}/?token={args.token or config.token_value}")
     return 0
-
-
-def _client(config: Config, args) -> HubClient:
-    return HubClient(args.hub or config.hub_url, args.token or config.token_value)
 
 
 # ------------------------------------------------------------------ 入口

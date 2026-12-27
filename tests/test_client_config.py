@@ -212,7 +212,7 @@ class SetupLocationTests(HomeTestCase):
         code, out, err = run_cli(["cli", "setup", "--hub", "http://hub:5",
                                   "--token", TOKEN])
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("setup failed: cannot write config", err)
+        self.assertIn("setup failed: cannot read existing config", err)
         self.assertNotIn("Traceback", err)
         self.assertNotIn(TOKEN, err)
 

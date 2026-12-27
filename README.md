@@ -790,7 +790,8 @@ Config lookup order: `--config` → `CALLTABLE_CONFIG` →
 `~/.calltable/config.json` → `~/.config/calltable/config.json` (on Windows the
 same paths under `%USERPROFILE%`). `ct setup` writes `~/.calltable/config.json`
 on a new machine and updates an existing `~/.config/calltable/config.json` in
-place, so older installs keep working. On Unix the file is created `0600`; a
+place, so older installs keep working. If the existing file cannot be read or is
+not a valid JSON object, `ct setup` reports it and leaves the file unchanged. On Unix the file is created `0600`; a
 directory `ct setup` creates is `0700`, an existing `~/.calltable` keeps its
 mode. If both user-level files exist,
 `~/.calltable/config.json` wins; `ct config show` and `ct doctor` name the file

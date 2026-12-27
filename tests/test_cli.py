@@ -650,7 +650,7 @@ class HostsOutputTests(unittest.TestCase):
         fake.get_json.return_value = state
         args = argparse.Namespace(json=False, hub=None, token=None)
         buffer = io.StringIO()
-        with mock.patch.object(cli_module, "_client", return_value=fake),                 contextlib.redirect_stdout(buffer):
+        with mock.patch.object(cli_module, "client_for", return_value=fake),                 contextlib.redirect_stdout(buffer):
             cli_module.cmd_hosts(None, args)
         output = buffer.getvalue()
         self.assertIn("group linux", output)
@@ -693,7 +693,7 @@ class HostsOutputTests(unittest.TestCase):
         fake.get_json.return_value = state
         args = argparse.Namespace(json=False, hub=None, token=None)
         buffer = io.StringIO()
-        with mock.patch.object(cli_module, "_client", return_value=fake), \
+        with mock.patch.object(cli_module, "client_for", return_value=fake), \
                 contextlib.redirect_stdout(buffer):
             cli_module.cmd_hosts(None, args)
         output = buffer.getvalue()
@@ -842,7 +842,7 @@ class HostsQueueVisibilityTests(unittest.TestCase):
         fake.get_json.return_value = state
         args = argparse.Namespace(json=False, hub=None, token=None)
         buffer = io.StringIO()
-        with mock.patch.object(cli_module, "_client", return_value=fake),                 contextlib.redirect_stdout(buffer):
+        with mock.patch.object(cli_module, "client_for", return_value=fake),                 contextlib.redirect_stdout(buffer):
             cli_module.cmd_hosts(None, args)
         out = buffer.getvalue()
         self.assertIn("DISK_LOW", out)
@@ -1055,7 +1055,7 @@ class JobContextCliTests(unittest.TestCase):
         fake = mock.Mock()
         fake.get_json.return_value = job
         out = io.StringIO()
-        with mock.patch.object(cli, "_client", return_value=fake), \
+        with mock.patch.object(cli, "client_for", return_value=fake), \
                 contextlib.redirect_stdout(out):
             cli.cmd_show(None, argparse.Namespace(
                 id=job["id"], json=False, hub=None, token=None))

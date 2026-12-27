@@ -333,7 +333,7 @@ class ArtifactReservationAndCliTests(unittest.TestCase):
                          repo=None, hub=None, token=None)
         import contextlib, io
         err = io.StringIO()
-        with mock.patch.object(cli, "_client", return_value=StubClient()), \
+        with mock.patch.object(cli, "client_for", return_value=StubClient()), \
                 contextlib.redirect_stderr(err):
             code = cli.cmd_apply(config, args)
         self.assertEqual(code, 2)

@@ -476,7 +476,7 @@ hub 和执行器共用一个 JSON 文件（`config.example.json` 是完整的起
 | `idempotency_window_seconds` | 0.3：幂等 key 保留多久（默认 24 小时） |
 | `public_url` | 0.3：写进 webhook 载荷的看板基础 URL（不含 token） |
 
-配置文件的查找顺序：`--config` → `CALLTABLE_CONFIG` → `~/.calltable/config.json` → `~/.config/calltable/config.json`（Windows 上是 `%USERPROFILE%` 下的同名路径）。`ct setup` 在新机器上写 `~/.calltable/config.json`；已有 `~/.config/calltable/config.json` 的机器就地更新旧文件，老安装照常可用。Unix 上文件一创建就是 0600；`ct setup` 新建的目录是 0700，已有的 `~/.calltable` 不改权限。两个用户级文件都在时用 `~/.calltable/config.json`，`ct config show` 和 `ct doctor` 会标出实际用的文件和被忽略的那个。
+配置文件的查找顺序：`--config` → `CALLTABLE_CONFIG` → `~/.calltable/config.json` → `~/.config/calltable/config.json`（Windows 上是 `%USERPROFILE%` 下的同名路径）。`ct setup` 在新机器上写 `~/.calltable/config.json`；已有 `~/.config/calltable/config.json` 的机器就地更新旧文件，老安装照常可用。已有的配置读不了或不是合法的 JSON 对象时，`ct setup` 报错退出，原文件不动。Unix 上文件一创建就是 0600；`ct setup` 新建的目录是 0700，已有的 `~/.calltable` 不改权限。两个用户级文件都在时用 `~/.calltable/config.json`，`ct config show` 和 `ct doctor` 会标出实际用的文件和被忽略的那个。
 
 配置文件里的相对路径（`data_dir`、`runs_root`、`mirror_root`、`profiles_dir`）相对配置文件所在的目录解析，不看进程的工作目录；开头的 `~` 会展开。更早的版本里 `runs_root`、`mirror_root`、`profiles_dir` 是跟着工作目录走的：如果 hub 或执行器是从别的目录启动、这几项又写的是相对路径，升级前先改成绝对路径，否则运行目录和镜像目录会换位置。
 

@@ -97,14 +97,23 @@ def write_config(path: str | Path, data: dict) -> Path:
 
 
 def merge_config(path: Path, updates: dict) -> dict:
-    data: dict = {}
-    if path.exists():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            data = {}
+    """已有配置加上 ``updates``；文件不存在就只有 ``updates``。
+
+    已有的文件读不了或不是 JSON 对象时抛 SetupError，不当成空配置：接着写下去
+    会把里面的 hosts、groups 等设置全部丢掉。
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise SetupError(
+            f"cannot read existing config {path}: {exc}; it was left unchanged. "
+            "Fix it or move it away, or pass --config <path>") from exc
+    if not isinstance(data, dict):
+        raise SetupError(
+            f"existing config {path} is not a JSON object; it was left "
+            "unchanged. Fix it or move it away, or pass --config <path>")
     data.update(updates)
     return data
 
