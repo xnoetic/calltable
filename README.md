@@ -656,9 +656,11 @@ ct kibotos status     # month-to-date estimate, budget, active workspaces
 
 A workspace is billed from its creation, and its disk even while it is stopped, so
 the hub deletes it on every path: job done, cancelled, superseded, failed launch,
-hub restart. A deletion that fails is retried until Kibotos confirms it, and the
-workspace keeps counting towards the budget meanwhile. As a second line of defence
-each workspace is created with a timeout after which Kibotos deletes it itself.
+hub restart. A deletion that fails is retried, and the workspace keeps counting
+towards the budget meanwhile. As a second line of defence each workspace is created
+with a timeout after which Kibotos deletes it itself. Once `max_task_timeout` +
+`timeout_grace` has passed, the hub stops retrying and logs the workspace id for you
+to check by hand.
 
 The estimate uses the [list prices of `nrt-1`](https://kibo.to/pricing): $0.0010
 per vCPU-hour, $0.0008 per GiB-hour of memory, and $0.04 per GiB-month of disk

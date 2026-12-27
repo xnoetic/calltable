@@ -419,7 +419,7 @@ ct kibotos status     # 本月至今的估算花费、预算、活跃的 Workspa
 
 ### 费用与清理
 
-Workspace 从创建起计费，停机后磁盘仍然计费，所以每条路径最后 hub 都会删除它：任务完成、取消、被顶替、拉起失败、hub 重启。删除失败会一直重试到 Kibotos 确认为止，期间仍计入预算。另有一道兜底：每台 Workspace 创建时都带到期时间，到点由 Kibotos 自己删除。
+Workspace 从创建起计费，停机后磁盘仍然计费，所以每条路径最后 hub 都会删除它：任务完成、取消、被顶替、拉起失败、hub 重启。删除失败会重试，期间仍计入预算。另有一道兜底：每台 Workspace 创建时都带到期时间，到点由 Kibotos 自己删除。超过 `max_task_timeout` + `timeout_grace` 仍删不掉，hub 就不再重试，并在日志里写出 Workspace id，需要人工检查。
 
 估算用的是 [`nrt-1` 的公开价](https://kibo.to/pricing)：每 vCPU 小时 0.0010 美元，内存每 GiB 小时 0.0008 美元，磁盘超出 10 GiB 的部分每 GiB 每月 0.04 美元。默认资源的 `light` 任务约每小时 0.005 美元。估算不等于账单，实际用量也要看。
 

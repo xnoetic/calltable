@@ -743,7 +743,9 @@ execution that is starting or running, two `state` values matter to a reader:
   confirmed to be running.
 * `cleanup`: the job is settled, but the provider has not confirmed that the
   instance is gone. It still counts towards the spend estimate, and the hub
-  keeps retrying the deletion, also after a restart.
+  retries the deletion, also after a restart, until the host's
+  `max_task_timeout` + `timeout_grace` has passed since the launch. The entry then
+  closes as `failed`.
 
 `GET /api/cloudrun` is the 0.3 form of the same summary for Cloud Run hosts only.
 It keeps its members and will not gain other providers.
