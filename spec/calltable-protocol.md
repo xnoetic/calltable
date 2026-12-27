@@ -108,6 +108,7 @@ retry can fix.
 Terminal states: `succeeded`, `failed`, `cancelled`, `timeout`, `error`.
 `cancelled` for a queued job uses exit code `-2`; a queued job whose queue hold
 expired is also `cancelled` with exit code `-2` and an explanatory `error`.
+So is a queued job replaced by a newer submission (§8.1).
 
 Cancelling a `running` job sets `cancel_requested`; the executor kills the
 process tree (or aborts preparation before launching it) and reports
