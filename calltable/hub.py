@@ -559,11 +559,13 @@ class Hub:
 
     @staticmethod
     def _job_capture_diff(body: dict) -> str:
-        mode = body.get("capture_diff") or ""
-        if mode and mode not in CAPTURE_MODES:
+        raw = body.get("capture_diff")
+        if raw is None or raw == "":
+            return ""
+        if not isinstance(raw, str) or raw not in CAPTURE_MODES:
             raise ValueError("capture_diff must be one of "
                              + ", ".join(CAPTURE_MODES))
-        return mode
+        return raw
 
     def _group_targets(self, group: str, project: str,
                        members: list[str]) -> list[str]:

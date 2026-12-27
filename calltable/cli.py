@@ -952,6 +952,8 @@ def cmd_show(config: Config, args) -> int:
         print(f"supersede key {job['supersede_key']}")
     if job.get("superseded_by"):
         print(f"superseded by {job['superseded_by']}")
+    if job.get("capture_diff"):
+        print(f"capture   {job['capture_diff']}")
     if job.get("hold_seconds"):
         print(f"hold      {human_duration(job['hold_seconds'])} without a "
               "queue heartbeat cancels it; `ct wait` heartbeats automatically")
@@ -1004,6 +1006,9 @@ def cmd_apply(config: Config, args) -> int:
                 raise changes.ChangesError("the download does not match its "
                                            "sha256; try again")
             header = changes.read_header(patch)
+            if header.get("job") != job["id"]:
+                raise changes.ChangesError("the captured changes belong to "
+                                           "another job")
             if header["base-commit"] != job.get("sha"):
                 raise changes.ChangesError("the captured changes belong to "
                                            "another commit")
@@ -1015,14 +1020,14 @@ def cmd_apply(config: Config, args) -> int:
 
 def _captured_changes(job: dict) -> dict:
     """任务的改动产物；没有时说清楚原因。"""
-    for artifact in job.get("artifacts") or []:
-        if artifact["name"] == changes.ARTIFACT_NAME:
-            return artifact
     if job["status"] not in TERMINAL_STATUSES:
         raise changes.ChangesError(f"job {job['id']} is still {job['status']}")
     if not job.get("capture_diff"):
         raise changes.ChangesError(f"job {job['id']} was submitted without "
                                    "--capture-diff")
+    for artifact in job.get("artifacts") or []:
+        if artifact["name"] == changes.ARTIFACT_NAME:
+            return artifact
     why = f"job {job['id']} has no captured changes (status={job['status']}"
     if job.get("error"):
         why += f", error={job['error']}"

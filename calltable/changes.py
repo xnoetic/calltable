@@ -19,8 +19,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat as stat_mod
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -35,9 +37,13 @@ CAPTURE_MODES = (CAPTURE_SUCCESS, CAPTURE_ALWAYS)
 MAX_PATCH_BYTES = 64 * 1024 * 1024
 #: 整个捕获过程最多占用槽位多久（秒）。
 CAPTURE_SECONDS = 120.0
+#: 应用到干净工作区时保留的 git 配置：不覆盖仓库自己的 core.autocrlf，但仍保留
+#: Windows 长路径与非 ASCII 路径显示。
+_CLEAN_APPLY_OPTS = ["-c", "core.longpaths=true", "-c", "core.quotepath=false"]
 
 _FORMAT = "1"
 _OID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+_HEADER_SPLIT = re.compile(rb"\r?\n\r?\n", re.MULTILINE)
 
 
 class ChangesError(Exception):
@@ -54,6 +60,10 @@ def capture(mirror: Path, work: Path, sha: str, job_id: str, scratch: Path,
     让 git 执行任意程序，所以这里不用它：在 ``scratch`` 下另建一个空仓库，对象
     从镜像借，用户级和系统级 git 配置也不读。``drop_env`` 里的变量不传给 git。
     """
+    mirror = Path(mirror).resolve()
+    work = Path(work).resolve()
+    scratch = Path(scratch).resolve()
+    out = Path(out).resolve()
     deadline = time.monotonic() + CAPTURE_SECONDS
     scratch.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="capture-", dir=scratch))
@@ -86,32 +96,114 @@ def capture(mirror: Path, work: Path, sha: str, job_id: str, scratch: Path,
         run("init", "-q", "--bare", "--template=", str(repo))
         # core.bare 必须关掉，否则 git 不认 GIT_WORK_TREE。
         run("--git-dir", str(repo), "config", "core.bare", "false")
-        env.update(GIT_DIR=str(repo), GIT_WORK_TREE=str(work),
-                   GIT_ALTERNATE_OBJECT_DIRECTORIES=str(
-                       Path(mirror).resolve() / "objects"))
+        if os.name == "nt":
+            # Windows 不支持 POSIX 可执行位；明确关闭 filemode，避免未动的
+            # 100755 文件在 git add -A 时被误判为权限变更。
+            run("--git-dir", str(repo), "config", "core.filemode", "false")
+        alternates = repo / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        # 必须写 LF：Windows 上 write_text 会写成 CRLF，git 把 \r 当成路径末尾。
+        alternates.write_bytes(((mirror / "objects").as_posix() + "\n").encode("utf-8"))
+        env.update(GIT_DIR=str(repo), GIT_WORK_TREE=str(work))
         base = run("rev-parse", "--verify", f"{sha}^{{tree}}").decode().strip()
         run("read-tree", base)
         run("add", "-A", "--", ".")
         result = run("write-tree").decode().strip()
         names = run("diff-tree", "-r", "-z", "--name-only", "--no-renames",
                     base, result)
-        with out.open("wb") as handle:
-            handle.write((f"calltable-diff: {_FORMAT}\njob: {job_id}\n"
-                          f"base-commit: {sha}\nbase-tree: {base}\n"
-                          f"result-tree: {result}\n\n").encode("ascii"))
-            handle.flush()
-            run("diff-tree", "-r", "-p", "--binary", "--full-index",
-                "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                "--src-prefix=a/", "--dst-prefix=b/", base, result,
-                stdout=handle)
-        size = out.stat().st_size
-        if size > MAX_PATCH_BYTES:
-            raise ChangesError(
-                f"the patch is {size} bytes (limit {MAX_PATCH_BYTES}); add "
-                "build output to .gitignore")
+        header = (f"calltable-diff: {_FORMAT}\njob: {job_id}\n"
+                  f"base-commit: {sha}\nbase-tree: {base}\n"
+                  f"result-tree: {result}\n\n").encode("utf-8")
+        _write_patch_bounded(
+            ["git", *gitops.GIT_CONFIG_OPTS, "diff-tree", "-r", "-p",
+             "--binary", "--full-index", "--no-renames", "--no-color",
+             "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+             "--dst-prefix=b/", base, result],
+            cwd=work, env=env, header=header, out=out,
+            err_path=tmp / "diff.err", deadline=deadline)
         return names.count(b"\0")
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree(tmp)
+
+
+def _rmtree(path: Path) -> None:
+    """删除临时仓库：git 对象在 Windows 上带只读属性，先去掉只读位再删。"""
+    def _force(func, target, exc) -> None:
+        if isinstance(exc, PermissionError):
+            try:
+                os.chmod(target, stat_mod.S_IWRITE | stat_mod.S_IREAD)
+                func(target)
+            except OSError:
+                pass
+
+    try:
+        shutil.rmtree(path, onexc=_force)
+    except OSError:
+        pass
+
+
+def _write_patch_bounded(argv: list[str], *, cwd: Path, env: dict[str, str],
+                         header: bytes, out: Path, err_path: Path,
+                         deadline: float) -> None:
+    """流式写出补丁：超过 :data:`MAX_PATCH_BYTES` 或超时立即杀掉 git，不把磁盘写爆。"""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise ChangesError(f"gave up after {CAPTURE_SECONDS:.0f}s")
+    if len(header) > MAX_PATCH_BYTES:
+        raise ChangesError(
+            f"the patch exceeds the {MAX_PATCH_BYTES} byte limit; add "
+            "build output to .gitignore")
+    timed_out = threading.Event()
+    oversized = False
+    with out.open("wb") as handle, err_path.open("wb") as err_file:
+        handle.write(header)
+        written = len(header)
+        proc = subprocess.Popen(
+            argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_file)
+
+        def on_timeout() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(left, on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_PATCH_BYTES:
+                    oversized = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                handle.write(chunk)
+        finally:
+            timer.cancel()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            proc.wait()
+    if oversized:
+        raise ChangesError(
+            f"the patch exceeds the {MAX_PATCH_BYTES} byte limit; add "
+            "build output to .gitignore")
+    if timed_out.is_set():
+        raise ChangesError(f"gave up after {CAPTURE_SECONDS:.0f}s")
+    if proc.returncode != 0:
+        detail = err_path.read_bytes().decode("utf-8", "replace").strip()[-500:]
+        raise ChangesError(f"git diff-tree failed: {detail}")
 
 
 # ---------------------------------------------------------------- 客户端：应用
@@ -119,7 +211,8 @@ def capture(mirror: Path, work: Path, sha: str, job_id: str, scratch: Path,
 def read_header(patch: Path) -> dict[str, str]:
     """读补丁开头的说明；格式不对抛 :class:`ChangesError`。"""
     with patch.open("rb") as handle:
-        head = handle.read(2048).split(b"\n\n", 1)[0].decode("utf-8", "replace")
+        head = _HEADER_SPLIT.split(handle.read(2048), maxsplit=1)[0].decode(
+            "utf-8", "replace")
     fields = dict(line.split(": ", 1) for line in head.splitlines()
                   if ": " in line)
     if fields.get("calltable-diff") != _FORMAT:
@@ -133,7 +226,7 @@ def read_header(patch: Path) -> dict[str, str]:
 
 def stat(patch: Path) -> str:
     """改动摘要。在仓库外面跑：在仓库子目录里 git apply 只看该目录下的文件。"""
-    patch = patch.resolve()
+    patch = Path(patch).resolve()
     return gitops.git(
         ["apply", "--stat", "--summary", str(patch)], cwd=patch.parent,
         env={"GIT_CEILING_DIRECTORIES": str(patch.parent.parent)}
@@ -177,6 +270,8 @@ def apply_to_worktree(repo: Path, patch: Path, header: dict[str, str],
     只有工作区内容和任务跑的那份完全一致时才应用；判断方式和 ``ct run`` 打快照
     时相同（干净树看 HEAD，有改动看快照的 tree）。
     """
+    repo = gitops.repo_root(repo)
+    patch = Path(patch).resolve()
     dirty = gitops.is_dirty(repo)
     current = gitops.tree_sha(
         repo, gitops.snapshot_commit(repo)[0] if dirty else "HEAD")
@@ -185,10 +280,10 @@ def apply_to_worktree(repo: Path, patch: Path, header: dict[str, str],
     _replay(repo, patch, header)
     if header["base-tree"] == header["result-tree"]:
         return
-    # 干净树按仓库自己的换行规则写（autocrlf 检出的是 CRLF）；有改动的快照是
-    # 按原始字节打的，也按原始字节写回去。
+    # 干净树按仓库自己的换行规则写（autocrlf 检出的是 CRLF），仍保留长路径和
+    # 非 ASCII 路径支持；有改动的快照是按原始字节打的，也按原始字节写回去。
     # git apply 先检查全部文件再写：会盖掉已有文件（比如被忽略的）时整体拒绝。
-    config_opts = None if dirty else []
+    config_opts = None if dirty else _CLEAN_APPLY_OPTS
     base = ["apply", "--whitespace=nowarn", "--no-ignore-whitespace"]
     gitops.git([*base, "--check", str(patch)], cwd=repo, config_opts=config_opts)
     if not dry_run:
@@ -198,6 +293,8 @@ def apply_to_worktree(repo: Path, patch: Path, header: dict[str, str],
 def apply_to_branch(repo: Path, patch: Path, header: dict[str, str],
                     branch: str, message: str, dry_run: bool = False) -> str:
     """在任务跑的那个提交上建一个提交和新分支；不切换分支，不碰工作区。"""
+    repo = gitops.repo_root(repo)
+    patch = Path(patch).resolve()
     ref = f"refs/heads/{branch}"
     if gitops.git(["check-ref-format", "--branch", branch], cwd=repo,
                   check=False).returncode != 0:

@@ -1745,6 +1745,9 @@ class Executor:
                     rel = path.relative_to(root).as_posix()
                 except ValueError:
                     continue
+                if rel == changes.ARTIFACT_NAME:
+                    # 保留给 --capture-diff，避免任务自己伪造改动补丁被普通产物收走。
+                    continue
                 matched = whole or next(
                     (pattern for pattern, regex in regexes if regex.fullmatch(rel)),
                     None)
@@ -1783,8 +1786,8 @@ class Executor:
                       mirror: Path, status: str) -> list[str]:
         """``--capture-diff``：把命令对工作区的改动作为产物回传。
 
-        和收产物一样，失败只记一条说明，不改 status / exit_code。放在收产物
-        之后：任务自己收了同名文件时，以这一份为准。
+        和收产物一样，失败只记一条说明，不改 status / exit_code。普通产物收集
+        会跳过 :data:`changes.ARTIFACT_NAME`，只有这里会上传这份文件。
         """
         mode = job.get("capture_diff") or ""
         if not mode or (mode != changes.CAPTURE_ALWAYS

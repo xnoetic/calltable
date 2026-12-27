@@ -45,7 +45,7 @@ The hub advertises what it supports in `GET /api/health`:
   "version": "0.3.0",
   "capabilities": ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                     "idempotency", "queue_hold", "base_check", "job_context",
-                    "supersede"],
+                    "supersede", "capture_diff"],
   "webhooks": {"enabled": true, "signature_version": "v1"}
 }
 ```
@@ -420,8 +420,9 @@ The dashboard snapshot. Besides `hosts`, `groups`, `group_queue`, `running`,
 
 After the command ends and the artifacts are collected, the executor compares the
 checkout with the submitted `sha` and uploads the difference as the artifact
-`.calltable/changes.patch`. It is stored, hashed and expired like any other
-artifact. New files count unless the repository's `.gitignore` files exclude
+`.calltable/changes.patch` (that path is reserved for captured changes and is
+skipped by normal artifact collection). It is stored, hashed and expired like any
+other artifact. New files count unless the repository's `.gitignore` files exclude
 them. A withdrawn job, or one that ended before its command started, captures
 nothing. A capture that fails, takes longer than 120 s or produces more than
 64 MiB adds a note to `error`; `status` and `exit_code` do not change.

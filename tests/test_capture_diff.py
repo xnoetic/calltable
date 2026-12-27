@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from calltable import changes, gitops
+from calltable import changes, cli, executor as executor_module, gitops
 from calltable.hub import Hub
 from tests.helpers import make_config
 
@@ -154,12 +154,42 @@ class CaptureTests(CaptureCase):
     def test_oversized_patch_and_time_limit(self):
         self.checkout()
         self.change()
-        with mock.patch.object(changes, "MAX_PATCH_BYTES", 100):
-            with self.assertRaisesRegex(changes.ChangesError, "gitignore"):
-                self.capture()
+        for limit in (100, 300):
+            with mock.patch.object(changes, "MAX_PATCH_BYTES", limit):
+                with self.assertRaisesRegex(changes.ChangesError, "gitignore"):
+                    self.capture()
+                self.assertFalse(self.patch.exists())
         with mock.patch.object(changes, "CAPTURE_SECONDS", 0):
             with self.assertRaisesRegex(changes.ChangesError, "gave up"):
                 self.capture()
+            self.assertFalse(self.patch.exists())
+
+    def test_relative_paths_work_without_polluting_worktree(self):
+        self.checkout()
+        self.change()
+        previous = Path.cwd()
+        os.chdir(self.root)
+        try:
+            count = changes.capture(
+                Path("mirror.git"), Path("run/work"), self.sha, "job-rel",
+                Path("run"), Path("rel.patch"))
+        finally:
+            os.chdir(previous)
+        self.assertEqual(count, 4)
+        self.assertEqual(changes.read_header(self.root / "rel.patch")["job"],
+                         "job-rel")
+        self.assertEqual([p.name for p in (self.root / "run").iterdir()],
+                         ["work"])
+
+    def test_untouched_executable_file_is_not_reported_changed(self):
+        # 含 Windows：通过 git index 记下 100755，未改动时捕获必须为 0。
+        (self.repo / "tool.sh").write_bytes(b"echo hi\n")
+        git(self.repo, "add", "tool.sh")
+        git(self.repo, "update-index", "--chmod=+x", "tool.sh")
+        git(self.repo, "commit", "-qm", "add executable")
+        self.checkout()
+        self.assertEqual(self.capture(), 0)
+        self.assertEqual(self.header["base-tree"], self.header["result-tree"])
 
 
 class ApplyTests(CaptureCase):
@@ -232,6 +262,83 @@ class ApplyTests(CaptureCase):
         with self.assertRaisesRegex(changes.ChangesError, "upgrade"):
             changes.read_header(self.patch)
 
+    def test_header_with_crlf_is_accepted(self):
+        raw = self.patch.read_bytes()
+        head, body = raw.split(b"\n\n", 1)
+        self.patch.write_bytes(head.replace(b"\n", b"\r\n") + b"\r\n\r\n" + body)
+        header = changes.read_header(self.patch)
+        self.assertEqual(header["base-commit"], self.sha)
+        self.assertEqual(header["result-tree"], self.header["result-tree"])
+
+
+class ArtifactReservationAndCliTests(unittest.TestCase):
+    def test_collect_artifacts_skips_reserved_changes_patch(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        config = make_config(root)
+        uploads: list[tuple[str, str]] = []
+
+        class StubClient:
+            def upload_file(self, path, file_path, headers=None):
+                uploads.append((path, (headers or {}).get("X-Calltable-Path", "")))
+
+            def request(self, *args, **kwargs):
+                return None, {}
+
+        ex = executor_module.Executor(config, client=StubClient())
+        work = root / "work"
+        (work / ".calltable").mkdir(parents=True)
+        (work / ".calltable" / "changes.patch").write_text("forged", encoding="utf-8")
+        (work / ".calltable" / "keep.txt").write_text("ok", encoding="utf-8")
+        notes = ex._collect_artifacts("job-1", work, [".calltable/**"])
+        self.assertEqual(notes, [])
+        self.assertEqual([name for _, name in uploads], [".calltable/keep.txt"])
+
+    def test_captured_changes_rejects_running_or_uncaptured_job_even_with_artifact(self):
+        fake = [{"name": changes.ARTIFACT_NAME, "sha256": "0" * 64, "size": 10}]
+        with self.assertRaisesRegex(changes.ChangesError, "still running"):
+            cli._captured_changes({"id": "j1", "status": "running",
+                                   "capture_diff": "success", "artifacts": fake})
+        with self.assertRaisesRegex(changes.ChangesError, "without --capture-diff"):
+            cli._captured_changes({"id": "j2", "status": "succeeded",
+                                   "capture_diff": "", "artifacts": fake})
+        art = cli._captured_changes({"id": "j3", "status": "succeeded",
+                                     "capture_diff": "success", "artifacts": fake})
+        self.assertEqual(art["name"], changes.ARTIFACT_NAME)
+
+    def test_cmd_apply_rejects_patch_with_mismatched_job_id(self):
+        import hashlib
+        from argparse import Namespace
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        patch_bytes = (f"calltable-diff: 1\njob: other-job\n"
+                       f"base-commit: {'a' * 40}\nbase-tree: {'b' * 40}\n"
+                       f"result-tree: {'b' * 40}\n\n").encode("utf-8")
+        digest = hashlib.sha256(patch_bytes).hexdigest()
+        job = {"id": "j-want", "status": "succeeded", "capture_diff": "success",
+               "sha": "a" * 40,
+               "artifacts": [{"name": changes.ARTIFACT_NAME, "sha256": digest,
+                              "size": len(patch_bytes)}]}
+
+        class StubClient:
+            def get_json(self, path):
+                return job
+
+            def download(self, path, dest):
+                Path(dest).write_bytes(patch_bytes)
+
+        config = make_config(Path(tmp.name))
+        args = Namespace(id="j-want", stat=True, dry_run=False, branch=None,
+                         repo=None, hub=None, token=None)
+        import contextlib, io
+        err = io.StringIO()
+        with mock.patch.object(cli, "_client", return_value=StubClient()), \
+                contextlib.redirect_stderr(err):
+            code = cli.cmd_apply(config, args)
+        self.assertEqual(code, 2)
+        self.assertIn("another job", err.getvalue())
+
 
 class HubFieldTests(unittest.TestCase):
     def setUp(self):
@@ -248,8 +355,8 @@ class HubFieldTests(unittest.TestCase):
         job = self.hub.create_job({**self.body, "capture_diff": "always"})
         self.assertEqual(job["capture_diff"], "always")
         self.assertEqual(self.hub._exec_payload(job)["capture_diff"], "always")
-        for bad in ("yes", True, ["always"]):
-            with self.assertRaises(ValueError):
+        for bad in ("yes", True, False, 0, [], {}, ["always"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.hub.create_job({**self.body, "capture_diff": bad})
 
     def test_field_is_part_of_the_idempotency_fingerprint(self):

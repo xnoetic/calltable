@@ -568,6 +568,7 @@ class EndToEndM1Tests(DumpLogsOnFailure, unittest.TestCase):
         shown = self._cli("apply", job_id, "--stat")
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("gen.bin", shown.stdout)
+        self.assertIn("capture   success", self._cli("show", job_id).stdout)
         dry = self._cli("apply", job_id, *repo, "--dry-run")
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertFalse((clone / "gen.bin").exists())
