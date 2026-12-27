@@ -64,7 +64,8 @@ IDEMPOTENCY_RE = KEY_RE
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                 "idempotency", "queue_hold", "exec_attach", "cloudrun", "providers",
-                "base_check", "job_context", "supersede", "capture_diff"]
+                "base_check", "job_context", "supersede", "capture_diff",
+                "kibotos"]
 
 
 class BaseNotMerged(ValueError):

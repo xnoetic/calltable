@@ -61,6 +61,8 @@ HOST_ONLY_FIELDS = {
     "slice": "systemd slices exist on the host; " + _HOST_ONLY_REASON,
     "cloudrun": "the Cloud Run image is part of the provider host; "
                 + _HOST_ONLY_REASON,
+    "kibotos": "the Kibotos template and packs are part of the provider host; "
+               + _HOST_ONLY_REASON,
     "unsupported": "marking a project unsupported on a host is a hub decision; "
                    + _HOST_ONLY_REASON,
     "note": "note belongs to an unsupported hub-side profile; " + _HOST_ONLY_REASON,

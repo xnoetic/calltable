@@ -141,6 +141,8 @@ class Profile:
     note: str = ""
     #: Cloud Run 执行环境（镜像、基础镜像、额外安装步骤），见 README「Cloud Run」。
     cloudrun: dict = field(default_factory=dict)
+    #: Kibotos 执行环境（Template、Pack、网络、git 中转），见 ``calltable/kibotos.py``。
+    kibotos: dict = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -179,6 +181,7 @@ class Profile:
             unsupported=bool(data.get("unsupported")),
             note=str(data.get("note") or ""),
             cloudrun=dict(data.get("cloudrun") or {}),
+            kibotos=dict(data.get("kibotos") or {}),
         )
 
 

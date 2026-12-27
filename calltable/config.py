@@ -18,7 +18,7 @@ DEFAULT_OWNER_TAILNET = ""
 DEFAULT_DATA_SUBDIR = ".calltable"
 #: 执行器一次一任务、由 hub 按需拉起的 provider。与
 #: ``calltable/provider.py`` 的 ``DRIVER_MODULES`` 一致。
-EPHEMERAL_PROVIDERS = ("cloudrun",)
+EPHEMERAL_PROVIDERS = ("cloudrun", "kibotos")
 
 
 class ConfigError(RuntimeError):

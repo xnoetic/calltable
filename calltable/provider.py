@@ -44,6 +44,7 @@ __all__ = ["DRIVER_MODULES", "EphemeralDriver", "EphemeralProvisioner",
 #: 用到的才导入；与 ``config.EPHEMERAL_PROVIDERS`` 保持一致（有测试）。
 DRIVER_MODULES = {
     "cloudrun": "calltable.cloudrun",
+    "kibotos": "calltable.kibotos",
 }
 
 #: 云端实例还没确认删掉的记录状态（见模块说明）。
