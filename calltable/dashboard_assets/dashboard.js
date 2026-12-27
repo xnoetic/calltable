@@ -718,7 +718,7 @@
         const info = hostStatusInfo(h);
         if (info.paused) {
           if (info.status === 'disabled') return;
-          const cr = h.cloudrun || null;
+          const cr = onDemandState(h);
           const extra = (info.status === 'over_budget' && cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null)
             ? ' (' + fmtUsd(cr.month_spend_usd) + '/' + fmtUsd(cr.monthly_budget_usd) + ')'
             : '';
@@ -843,10 +843,19 @@
     };
   }
 
+  // 旧 hub（0.3）只有 cloudrun 字段，没有 provider_display，也只支持 Cloud Run。
+  function onDemandState(host) {
+    return host.provider_state || host.cloudrun || null;
+  }
+
+  function onDemandLabel(host) {
+    return '按需 ' + (host.provider_display || host.provider || 'Cloud Run');
+  }
+
   function onDemandNoticeText(host) {
     const info = hostStatusInfo(host);
     if (!info.paused) return '';
-    const cr = host.cloudrun || null;
+    const cr = onDemandState(host);
     if (info.status === 'over_budget') {
       const spendPart = (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null)
         ? '本月估算 ' + fmtUsd(cr.month_spend_usd) + ' / ' + fmtUsd(cr.monthly_budget_usd) + ' · '
@@ -904,11 +913,12 @@
   function hostSummaryLine(host) {
     if (host.on_demand) {
       const bits = [];
-      const cr = host.cloudrun || null;
+      const cr = onDemandState(host);
       if (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null) {
         bits.push('按需 · ' + fmtUsd(cr.month_spend_usd) + '/' + fmtUsd(cr.monthly_budget_usd));
       } else {
-        bits.push('按需 Cloud Run');
+        bits.push(cr && cr.month_spend_usd != null
+          ? onDemandLabel(host) + ' · ' + fmtUsd(cr.month_spend_usd) : onDemandLabel(host));
       }
       if ((host.locks || []).length) bits.push('锁 ' + host.locks.join(','));
       return bits.slice(0, 2).join(' · ');
@@ -932,13 +942,16 @@
       rows.push({ k: k, html: esc(v), wide: !!wide });
     };
     if (host.on_demand) {
-      const cr = host.cloudrun || null;
-      add('模式', '按需 Cloud Run');
+      const cr = onDemandState(host);
+      add('模式', onDemandLabel(host));
       add('状态', info.shortLabel);
       if (cr && cr.month_spend_usd != null && cr.monthly_budget_usd != null) {
         add('本月估算', fmtUsd(cr.month_spend_usd) + ' / ' + fmtUsd(cr.monthly_budget_usd));
       }
-      if (cr && cr.on_budget_exceeded) {
+      if (cr && cr.month_spend_usd != null && cr.monthly_budget_usd == null) {
+        add('本月估算', fmtUsd(cr.month_spend_usd) + '（不封顶）');
+      }
+      if (cr && cr.on_budget_exceeded && cr.monthly_budget_usd != null) {
         add('超限策略', cr.on_budget_exceeded === 'fail' ? '直接失败' : '继续排队');
       }
       if (host.last_seen) add('最近活动', fmtAgo(host.last_seen));

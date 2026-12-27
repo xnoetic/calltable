@@ -52,7 +52,7 @@ calltable/
 ```
 
 各模块单一职责：
-- **`calltable/gitrelay.py`**：管理 `GitRelay` 数据结构、URL 校验与打码（`redact_url` / `url_kind` / `repo_identity`）、匿名可见性探测（`anonymous_ls_remote` / `repo_visibility`）、有界子进程执行（`run_bounded` / `run_git`）以及 `GitRelayManager`（向远端推临时 ref `refs/calltable/jobs/<id>/{head,base}`、任务结束后批量删 ref、失败按 `push_url` 退避、满 24h 放弃并在日志与 `note` 留痕）。`cloudrun.py` 原样 re-export 原有函数与常量。
+- **`calltable/gitrelay.py`**：管理 `GitRelay` 数据结构、URL 校验与打码（`redact_url` / `url_kind` / `repo_identity`）、匿名可见性探测（`anonymous_ls_remote` / `repo_visibility`）、有界子进程执行（`run_bounded` / `run_git`）以及 `GitRelayManager`（向远端推临时 ref `refs/calltable/jobs/<id>/{head,base}`、任务结束后批量删 ref、失败按 `push_url` 退避、满 24h 放弃并在日志与 `note` 留痕）。`cloudrun.py` 原样 re-export 原有函数与常量；模块内部查找随代码搬到 `gitrelay`，因此测试里对这些函数的 mock 目标改为 `calltable.gitrelay`，断言不变。报错里的配置段名（`cloudrun.git` / `kibotos.git`）参数化；git 失败抛 `ProviderError`（`CloudRunError` 是它的子类）。
 - **`calltable/provider.py`**：
   - **`Provider`（顶层协议）**：
     - `provider_name: str`、`display_name: str`、`hosts: list[str]`
@@ -67,12 +67,13 @@ calltable/
     - `monthly_budget_usd: float | None = 120.0`（设为 `null` 关闭月度花费封顶）
     - `on_budget_exceeded: str = "queue"`（`"queue"` 或 `"fail"`）
     - `max_task_timeout: int`、`timeout_grace: int`、`attach_timeout: int`、`launch_cooldown: int`、`heartbeat_timeout: int`、`reconcile_interval: int`
-    - `cleanup_grace: int`：任务进入终态后等待多久才向云端发取消/删除请求。Cloud Run 默认等于 `timeout_grace`（`5m`，等容器自行退出），Kibotos 默认 `10s`（立即删机止费，同时给执行器尾心跳留窗口）。
-    - 方法：`slot_resources(slot) -> tuple[float, float, float]`（`vcpu, memory_gib, disk_gib`）、`task_timeout(job_timeout) -> int`、`cost(seconds, vcpu, memory_gib, disk_gib=0.0) -> float`。
-  - **`ExecutionStatus`**：`@dataclass(frozen=True)`，字段 `finished: bool`、`detail: str = ""`、`ended_at: float | None = None`。
+    - `cleanup_grace: int | None = None`（`None` 沿用 `timeout_grace`）：任务进入终态后等待多久才向云端发取消/删除请求。Cloud Run 默认等于 `timeout_grace`（`5m`，等容器自行退出），Kibotos 默认 `10s`（立即删机止费，同时给执行器尾心跳留窗口）。
+    - 方法：`cleanup_delay() -> int`、`over_budget(spend) -> bool`、`task_timeout(job_timeout) -> int`、`cost(seconds, vcpu, memory_gib, disk_gib=0.0) -> float`。
+  - **`ExecutionStatus`**：`@dataclass(frozen=True)`，字段 `finished: bool`、`detail: str = ""`、`ended_at: float | None = None`、`needs_cleanup: bool = False`（执行器已经不在，但实例还占着计费资源，仍要删除）。
   - **`LaunchSpec`**：`cloud_job: str`、`vcpu: float`、`memory_gib: float`、`disk_gib: float = 0.0`。
   - **`EphemeralDriver`（云厂商最小驱动契约）**：
-    - `provider_name: str`、`display_name: str`
+    - `provider_name: str`、`display_name: str`、`label` / `execution_label`（任务错误信息里的叫法）
+    - `retry_cancel: bool = False`（删除失败时保留记录继续重试）、`can_find: bool = False` 与 `find_execution(settings, job_id) -> str`（按任务 id 找回没来得及落盘的实例；确认没有返回空串，查不清楚抛错）
     - `parse_settings(host: str, raw: dict, *, hub_url: str) -> EphemeralSettings`
     - `launch_spec(settings, job: dict, profile: Profile | None) -> LaunchSpec`
     - `launch(settings, job: dict, profile: Profile | None, *, env: dict[str, str], task_timeout: int, on_created: Callable[[str], None], is_closing: Callable[[], bool]) -> str`
@@ -83,11 +84,13 @@ calltable/
     - `summary_extra(settings) -> dict`（附加各厂商元信息，如 Cloud Run 的 `project`/`region`，Kibotos 的 `zone`/`api_url`/`template`；严禁包含任何密钥）
   - **`EphemeralProvisioner(Provider)`**：
     - 复用并泛化原 `cloudrun.Provisioner` 的完整状态机：`tick()` → `_reconcile()`（对账执行记录 + 清理孤儿 `pending:` 占位 + 清理待删 `git_refs`）→ `_provision()`（冷却检查 → 排队检查 → 预算检查 → `touch_host` → `claim(host, pending:<rand>)` → `_launch`）。
-    - `_launch` 传入 `on_created` 回调：驱动一旦在云端建出实例（如拿到 `wks_...`），立即写入 `cloud_executions.execution` 并置 `state="creating"`；随后无论等待就绪失败、启动进程失败还是 Hub 意外崩溃重启，对账都能凭已落盘的 `execution` 完成回收，杜绝漏删。
+    - `_launch` 传入 `on_created` 回调：驱动一旦在云端建出实例（如拿到 `wks_...`），立即写入 `cloud_executions.execution` 并置 `state="creating"`；随后无论等待就绪失败、启动进程失败还是 Hub 意外崩溃重启，对账都能凭已落盘的 `execution` 完成回收。`launch` 失败时 driver 只抛错，由编排层统一处理：先放回队列（之后执行器就 attach 不上了），再删实例；此时执行器如果已经 attach，按拉起成功处理。
+    - **`cleanup` 状态**：任务已了结、云端实例还没确认删掉（删除失败，或建实例的请求结果不明、driver 抛出 `ProviderError(maybe_created=True)`）。记录不写 `ended`，继续计入估算花费，每轮重试（没有实例名时先 `find_execution`）；超过 `max_task_timeout + timeout_grace` 仍失败则关闭记录，并把实例名留在 `note` 与日志里。Cloud Run 的 `retry_cancel` 为假，行为不变。
+    - 任务已经放回队列并归了别的主机、而记录还没关（Hub 恰好在两步之间退出）时，只清理实例，不改动那个任务。
     - `job_done` 且云端实例仍在运行时，按 `current - finished_at >= settings.cleanup_grace` 触发 `driver.cancel(...)`；被用户取消或 `--supersede-key` 顶替的运行中任务走同一条回收路径。
     - 当 `settings.monthly_budget_usd is None` 时跳过预算判定（`over_budget` 恒为 `False`）。
   - **`ProviderManager`**：
-    - 注册内置 driver 工厂（`"cloudrun"`、`"kibotos"`），按 `config.hosts` 中实际出现的 provider 按需加载（未配置时不导入对应模块，也不起后台线程）。
+    - 注册表 `DRIVER_MODULES`（provider 名 → 模块，模块提供 `create_provider(hub, api=None)`；测试保证与 `EPHEMERAL_PROVIDERS` 一致），按 `config.hosts` 中实际出现的 provider 按需加载（未配置时不导入对应模块，也不起后台线程）。
     - 为每个激活的 `Provider` 启一条独立守护线程（`hub-provider-<name>`），避免某一云平台慢调用阻塞 janitor 或其他 provider。
     - 暴露按主机查询接口：`host_state(host, at)`、`status(host, at)`、`available(host)`、`provider_of(host)`、`summary(provider=None)`、`tick_all()`、`get(provider_name)`。
 
@@ -188,7 +191,7 @@ calltable/
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `api_url` | `https://api.kibo.to` | Kibotos 控制面基址（仅接受 `http://` 或 `https://`，末尾斜杠自动去除） |
+| `api_url` | `https://api.kibo.to` | Kibotos 控制面基址（仅接受 `https://`；`http://` 只允许回环地址，供测试使用；末尾斜杠自动去除） |
 | `api_key` / `api_key_env` | `""` / `"KIBOTOS_API_KEY"` | 组织 API Key（`kb_...`）；优先读 `api_key`，否则在运行时从环境变量 `api_key_env` 读取（缺失时启动打告警、实际发 HTTP 请求时报 `KibotosError`，方便注入假 `KibotosAPI` 单测）。必须具备 `workspaces:read` 与 `workspaces:write` |
 | `zone` | `""` | 目标可用区（如 `nrt-1`）；空串表示由 Kibotos 使用组织默认可用区 |
 | `template` | `""` | 主机级默认 Template（字符串 ID 或 `{"id", "tag"|"revision"}`）；当任务无 profile 或 profile 未写 `kibotos.template` 时回退使用 |
@@ -277,10 +280,13 @@ calltable/
    - **标签清洗**：`POST /v1/workspaces` 写入 `managed-by=calltable`、`calltable.host`、`calltable.project`、`calltable.slot`、`calltable.job`；所有键值按 Kibotos 规则（1–63 字符，合法字符集，首尾为字母或数字）规范化，避免因主机/项目名含特殊字符导致 `400 invalid_request`。
    - **长轮询等待（`wait_workspace`）**：每次请求 `GET /v1/workspaces/{id}/wait?status=available&status=failed&timeout=<min(60, remaining)>`（socket 超时为 `chunk + 15s`）：
      - `200`：返回 Workspace 对象；
-     - `408 wait_timeout`：在未超 `ready_timeout` 且 Hub 未关闭时继续下一轮；
+     - 网关 `408 wait_timeout`：在未超 `ready_timeout` 且 Hub 未关闭时继续下一轮；
      - `409 unexpected_status`：直接返回 `error.details.workspace`（由调用方读取 `failure.code/message` 判失败）；
      - 瞬时网络错误 / `5xx`：短暂退避重试直到 `ready_timeout` 或 Hub 关闭。
-   - **幂等删除（`delete_workspace`）**：`200` / `202` / `204` / `404 (workspace_not_found)` 均视为删除完成。
+   - **幂等删除（`delete_workspace`）**：`202`（异步删除已受理）、`200` / `204`、`404 (workspace_not_found)` 视为成功；`401` / `403` / `409` / `5xx` 与网络错误抛错，由编排层留在 `cleanup` 状态重试。
+   - **禁用重定向**：`urllib` 默认会带着 `Authorization` 跟随重定向，控制面使用拒绝一切 3xx 的 opener。
+   - **创建结果不明**：网络错误、`5xx`（含 `503 outcome_unknown`）用同一个 `Idempotency-Key` 重试；仍无结论就抛 `maybe_created=True`。之后按标签 `calltable.job=<id>` 列表查回；响应里 `unavailable_zones` 非空视为没查清，继续重试。
+   - 申请 session 的请求体固定为 `{}`，成功状态码为 `201`。
 
 2. **数据面进程启动（`curl --http2` + Connect Server Streaming RPC）**
    - 端点：`POST {endpoint}/kibotos.ctrl.v1.ProcessService/Start`（**不跟随 HTTP 重定向**，遵循 Kibotos 安全规范：绝不把 `credential` 转发到第三方地址）。
@@ -303,10 +309,11 @@ calltable/
      }
      ```
      （可选字段为空时省略。）
-   - **凭据不进 `argv` 与 HTTP 状态分辨**：创建权限 `0600` 的临时文件，写入 curl config（`header = "Authorization: Bearer <credential>"` 与 `header = "Content-Type: application/connect+json"`），并配一份临时响应头文件 `-D <hdr_file>`，以 `curl --http2 --no-buffer --silent --show-error --max-redirs 0 -D <hdr_file> -K <cfg> -X POST --data-binary @- <url>` 启动，进程结束后在 `finally` 中删除临时文件。请求体通过 `stdin` 管道发送，随后关闭 `stdin`。若响应头状态码非 `200`（如 `401`/`503`），直接按普通 JSON 错误体解析并抛 `KibotosError`，避免误按 Connect 5 字节帧解码。
+   - **凭据不进 `argv` 与 HTTP 状态分辨**：创建权限 `0600` 的临时文件，写入 curl config（`header = "Authorization: Bearer <credential>"` 与 `header = "Content-Type: application/connect+json"`、`header = "Connect-Protocol-Version: 1"`），并配一份临时响应头文件 `-D <hdr_file>`，以 `curl -q --http2 --proto =https --no-buffer --silent --show-error --max-redirs 0 -D <hdr_file> -K <cfg> -X POST --data-binary @- <url>` 启动，进程结束后在 `finally` 中删除临时文件。请求体通过 `stdin` 管道发送，随后关闭 `stdin`。若响应头状态码非 `200`（如 `401`/`503`），直接按普通 JSON 错误体解析并抛 `KibotosError`，避免误按 Connect 5 字节帧解码。`-q` 必须是第一个参数（不读 `~/.curlrc`）；回环 `http://` 端点仅供测试，改用 `--http2-prior-knowledge --proto =http`。
    - **流式帧解析与断连**：在独立会话（POSIX `start_new_session=True`）中读取 stdout 的 5 字节帧头与对应长度 JSON 负载（受 `process_start_timeout` 约束）：
      - 收到含 `"attached"` 的数据帧（`flag == 0`）：立即终止 `curl` 进程组并返回 `attached`（含 `pid`、`execId`）。Kibotos 保证进程归属于 Workspace，断连后继续运行。
      - 收到含 `"exited"` 的数据帧或 `flag & 2` 的结束帧（含 `"error"`）：立即终止 `curl` 并抛出 `KibotosError`。
+     - 单帧上限 16 MiB，超过即报错；HTTP 200 也可能在结束帧里带错误。
      - 超时或意外 EOF（未收到 `attached`）：杀掉 `curl` 进程组并抛出 `KibotosError`。
 
 ### 3.4 两步拉起与对账状态机
@@ -318,18 +325,18 @@ EphemeralProvisioner._launch()
   3. ws = api.create_workspace(payload, idempotency_key=f"ct-ws-{job_id}")
   4. on_created(ws["id"])      --> 立刻把 execution=wks_... 持久化进 SQLite！
   5. ws = api.wait_workspace(ws["id"], statuses=("available", "failed"), timeout=ready_timeout)
-     └─ status != "available" -> 尝试 delete_workspace(ws["id"]) -> 抛 KibotosError
+     └─ status != "available" -> 抛 KibotosError（编排层：放回队列 -> 删除）
   6. sess = api.create_session(ws["id"], idempotency_key=f"ct-sess-{job_id}")
   7. api.start_process(sess["endpoint"], sess["credential"], argv=[entrypoint], env=...)
-     └─ 失败 -> 尝试 delete_workspace(ws["id"]) -> 抛 KibotosError
+     └─ 失败 -> 抛 KibotosError（编排层：放回队列 -> 删除；执行器已 attach 则算成功）
   8. cloud_update(job_id, execution=ws["id"], state="launched")
 ```
 
 对账与异常收口：
-- **任意拉起步骤失败**：`EphemeralProvisioner` 标记该次 execution 为 `failed` 并记录 `ended`；若属溢出组且尚未 attach，调 `requeue_unattached` 放回队列并启动 `launch_cooldown`，否则直接记任务 `error`。
+- **任意拉起步骤失败**：`EphemeralProvisioner` 删除已建出的实例，确认后标记该次 execution 为 `failed` 并记录 `ended`，删除失败则留在 `cleanup` 重试；若属溢出组且尚未 attach，调 `requeue_unattached` 放回队列并启动 `launch_cooldown`，否则直接记任务 `error`。
 - **Hub 在步骤 4–8 间崩溃重启**：`cloud_executions` 已有 `execution = wks_...`，重启后对账检测到 `attach_timeout` 到期（或 Workspace 已 `failed`/`stopped`），会调 `DELETE /v1/workspaces/{id}` 并按未 attach 规则放回队列或记失败；即使 Hub 永久失联，Workspace 自身的 `timeout: {seconds: task_timeout, action: "delete"}` 也会在到期后自动删除止费。
-- **运行中观测**：`describe` 把 `stopped` / `failed` / `deleting` / `404` 判为 `finished=True`，从 `last_stop`（如 `host_memory_exhausted`、`expired`、`guest_shutdown`）、`failure` 及 `guest_observation`（如 `memory_kill_count > 0`、`memory_condition == "saturated"`、`storage_observations`）拼出人类可读的诊断 `detail`，写入 `cloud_executions.note` 及任务 `error`（若在报告终态前退出）。
-- **任务正常/异常/取消/顶替结束**：一旦 `job.status in TERMINAL`，满 `cleanup_grace`（默认 10s）后立刻调 `delete_workspace(ws_id)` 并写入 `ended = now()`，停止计费并停止累计估算花费。
+- **运行中观测**：`describe` 把 `stopped` / `failed` / `deleting` / `404` 判为 `finished=True`，其中 `stopped` / `failed` 同时 `needs_cleanup=True`（停机后根盘仍计费，必须 `DELETE`）；`unknown` 不算结束；从 `last_stop`（如 `host_memory_exhausted`、`expired`、`guest_shutdown`）、`failure` 及 `guest_observation`（如 `memory_kill_count > 0`、`memory_condition == "saturated"`）和 Workspace 顶层的 `storage_observations`拼出人类可读的诊断 `detail`，写入 `cloud_executions.note` 及任务 `error`（若在报告终态前退出）。
+- **任务正常/异常/取消/顶替结束**：一旦 `job.status in TERMINAL`，满 `cleanup_grace`（默认 10s）后立刻调 `delete_workspace(ws_id)` ，受理后写入 `ended = now()`，停止计费并停止累计估算花费。
 
 ### 3.5 执行器资产（`calltable/kibotos_assets/`）
 
@@ -340,7 +347,7 @@ EphemeralProvisioner._launch()
      - 其次回退 `${CALLTABLE_ROOT:-/opt/calltable}`（自包含 Template 布局）。
    - **可选 userspace Tailscale**：当 `TS_AUTHKEY` 非空时，启动 `tailscaled --tun=userspace-networking --state=mem:` 并 `tailscale up`，把 `hub_proxy` 设为 `http://127.0.0.1:1055`，随即 `unset TS_AUTHKEY`；`TS_AUTHKEY` 为空时直接跳过（走直连 HTTPS 或 Kibotos Egress）。
    - **非 root Git 兜底**：Pack 模式下不能修改只读系统配置，若当前环境未配置 `user.name`/`user.email`，设置 `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME`/`GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL`（或在用户级配置默认分支 `main` 与 `advice.detachedHead=false`），确保测试夹具与快照检出正常工作。
-   - 写出临时 `config.json`（`"token": ""`，令牌保留在环境变量 `CALLTABLE_TOKEN` 中，不落盘；`"use_systemd": false`；`"max_jobs": 1`；`"min_free_gb": 0`；`"runs_max_gb": 0`；`"mirror_root"` 在存在 `/opt/calltable/mirrors` 时优先使用预置镜像）。
+   - 写出临时 `config.json`（`"token": ""`，令牌保留在环境变量 `CALLTABLE_TOKEN` 中，不落盘；`"use_systemd": false`；`"max_jobs": 1`；`"min_free_gb": 0`；`"runs_max_gb": 0`；`"mirror_root"` 仅在 `/opt/calltable/mirrors` 可写时使用预置镜像，执行器要在里面 fetch；Template 构建时把它 chown 给运行用户）。
    - 最后执行 `python3 -m calltable exec --config "$STATE/config.json" --once --job-id "$CALLTABLE_JOB_ID"`（注意使用 `trap` 清理 `tailscaled` 时不要用 `exec` 吃掉清理钩子，而是透传退出码后由 `trap` 优雅退出）。
 
 2. **`Pack.Containerfile.template`**：
@@ -360,7 +367,9 @@ EphemeralProvisioner._launch()
 
 3. **`Template.Containerfile.template`**：
    - 基于 `ARG BASE_IMAGE=python:3.12-slim`，检查/安装 `git`、`python3 >= 3.12`、`ca-certificates`，复制静态 `tailscaled`/`tailscale`，执行 profile 的 `@@INSTALL@@`，写入 `calltable` 到 `/opt/calltable/calltable`、安装 `/usr/local/bin/calltable-kibotos-entrypoint`，设置 `@@ENV@@`。
-   - 遵守 Kibotos 规则（**Template 不能以 `root` 运行**）：若 profile 指定了非 root `user` 则切换该用户，否则创建普通用户 `calltable`（带 home 与 `/bin/bash`）并 `USER calltable`。
+   - 遵守 Kibotos 规则（**Template 不能以 `root` 运行**）：若 profile 指定了非 root `user` 则切换该用户，否则创建普通用户 `calltable`（带 home 与 `/bin/bash`）并 `USER calltable`。`user` 写 `root` / `0` 时直接拒绝。
+
+Pack 的 `bin` 在 `PATH` 中排在 Template 自带工具之后，入口因此按自身所在目录找 `tailscale` / `tailscaled`，不依赖 `PATH`。
 
 ### 3.6 运维 CLI（`ct kibotos ...`）
 
@@ -369,7 +378,7 @@ EphemeralProvisioner._launch()
 | 子命令 | 作用 |
 |---|---|
 | `ct kibotos status` | 调 `GET /api/providers?provider=kibotos`，输出每台 Kibotos 主机的 zone、本月估算花费/预算、冷却状态与活跃 Workspace 列表 |
-| `ct kibotos pack [--host H] [--mount calltable-exec] [--display-name ...] [--pack-id pck_...] [--tag latest] [--context DIR] [--apply]` | 生成通用执行器 Pack 上下文并打印/执行 `kibo pack build`（指定 `--pack-id` 时用 `kibo pack revision build`） |
+| `ct kibotos pack [--host H] [--mount calltable-exec] [--display-name ...] [--pack-id pck_...] [--tag latest] [--context DIR] [--apply]` | 生成通用执行器 Pack 上下文并打印/执行 `kibo pack build <dir> --display-name ... --tag ... --no-input --json`（指定 `--pack-id` 时用 `kibo pack revision build <id> <dir> --tag ... --no-input --json`） |
 | `ct kibotos template --project P [--host H] [--template-id tpl_...] [--display-name ...] [--tag latest] [--context DIR] [--apply]` | 按项目 profile 的 `kibotos` 段生成自包含 Template 上下文并打印/执行 `kibo template build`（指定 `--template-id` 时用 `kibo template revision build`） |
 
 ---

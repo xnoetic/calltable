@@ -296,12 +296,16 @@ const hCool = { name: 'cloudrun', on_demand: true, online: false, status: 'cooli
   cloudrun: { month_spend_usd: 5, monthly_budget_usd: 120, cooldown_until: now + 120, cooldown_reason: 'quota' } };
 const hDisabled = { name: 'cloudrun', on_demand: true, online: false, status: 'disabled',
   slots: { light: 4 }, used: {}, running: [], locks: [] };
+const hUncapped = { name: 'kb', on_demand: true, online: true, status: 'ready',
+  slots: { light: 5 }, used: {}, provider: 'kibotos', provider_display: 'Kibotos',
+  provider_state: { month_spend_usd: 3.5, monthly_budget_usd: null, on_budget_exceeded: 'queue' } };
 const hLegacy = { name: 'cloudrun', on_demand: true, online: true,
   slots: { light: 4 }, used: {}, running: [], locks: [] };
 const hStaticOn = { name: 'devpc', online: true, slots: { light: 4 }, used: {}, running: [], locks: [] };
 const hStaticOff = { name: 'aliyun', online: false, slots: { light: 2 }, used: {}, running: [], locks: [] };
 
 const out = {
+  uncapped: { summary: hostSummaryLine(hUncapped), telemetry: hostTelemetryRows(hUncapped) },
   classes: {
     ready: hostStateClass(hReady),
     over_budget: hostStateClass(hBudget),
@@ -363,7 +367,8 @@ class DashboardHostStatusBehaviourTests(unittest.TestCase):
         source = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
         blocks = [_js_block(source, "const ON_DEMAND_STATUS = {") + ";"]
         blocks += [_js_block(source, f"function {name}(") for name in (
-            "fmtUsd", "onDemandStatus", "hostStatusInfo", "onDemandNoticeText",
+            "fmtUsd", "onDemandState", "onDemandLabel", "onDemandStatus",
+            "hostStatusInfo", "onDemandNoticeText",
             "hostStateClass", "hostSummaryLine", "hostTelemetryRows",
             "hostTagsHtml", "patchKpis", "patchAlerts")]
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +408,15 @@ class DashboardHostStatusBehaviourTests(unittest.TestCase):
         self.assertIn("直接失败", self.out["notices"]["budget_fail"])
         self.assertIn("quota", self.out["notices"]["cool"])
         self.assertIn("已停用", self.out["notices"]["disabled"])
+
+    def test_other_provider_without_a_cap_shows_only_the_spend(self):
+        shown = {key: json.dumps(value, ensure_ascii=False)
+                 for key, value in self.out["uncapped"].items()}
+        self.assertEqual(self.out["uncapped"]["summary"], "按需 Kibotos · $3.50")
+        self.assertIn("按需 Kibotos", shown["telemetry"])
+        self.assertIn("$3.50（不封顶）", shown["telemetry"])
+        self.assertNotIn("超限策略", shown["telemetry"])
+        self.assertNotIn("null", shown["telemetry"])
 
     def test_kpis_and_alerts_do_not_treat_over_budget_as_severe_outage(self):
         self.assertEqual(self.out["kpiTextOverBudgetOnly"], "1/2")

@@ -1220,16 +1220,17 @@ def cmd_hosts(config: Config, args) -> int:
               f"queue={host.get('queue', 0)}{flags}")
         system = host.get("system") or {}
         detail = []
-        cloudrun = host.get("cloudrun") or {}
-        if cloudrun and cloudrun.get("monthly_budget_usd") is not None:
-            detail.append(
-                f"spend=${float(cloudrun.get('month_spend_usd') or 0):.2f}/"
-                f"${float(cloudrun['monthly_budget_usd']):.2f}"
-            )
-            if host.get("status") == "over_budget" and cloudrun.get("on_budget_exceeded"):
-                detail.append(f"on_budget_exceeded={cloudrun['on_budget_exceeded']}")
-            if host.get("status") == "cooling_down" and cloudrun.get("cooldown_reason"):
-                detail.append(f"cooldown_reason={cloudrun['cooldown_reason']}")
+        # 旧 hub（0.3）只有 cloudrun 字段。
+        demand = host.get("provider_state") or host.get("cloudrun") or {}
+        if demand:
+            spend = f"spend=${float(demand.get('month_spend_usd') or 0):.2f}"
+            if demand.get("monthly_budget_usd") is not None:
+                spend += f"/${float(demand['monthly_budget_usd']):.2f}"
+            detail.append(spend)
+            if host.get("status") == "over_budget" and demand.get("on_budget_exceeded"):
+                detail.append(f"on_budget_exceeded={demand['on_budget_exceeded']}")
+            if host.get("status") == "cooling_down" and demand.get("cooldown_reason"):
+                detail.append(f"cooldown_reason={demand['cooldown_reason']}")
         if system and (not host.get("on_demand") or host.get("running")):
             if system.get("disk_free_gb") is not None:
                 detail.append(f"disk_free={system['disk_free_gb']}G")

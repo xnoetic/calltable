@@ -22,6 +22,7 @@ from unittest import mock
 
 from calltable import cloudrun
 from calltable import cloudrun_cli
+from calltable import gitrelay
 from calltable.client import HubClient
 from calltable.cloudrun import CloudRunSettings, Provisioner
 from calltable.db import PENDING_WORKER_PREFIX
@@ -1467,7 +1468,7 @@ class GitRelayHubTests(GitRelayBase):
         self.assertNotEqual(self.store.cloud_executions()[0]["git_refs"], "")
         moved.rename(self.remote)
         # 退避期内不重试
-        with mock.patch.object(cloudrun, "run_git") as git_call:
+        with mock.patch.object(gitrelay, "run_git") as git_call:
             with contextlib.redirect_stdout(io.StringIO()):
                 self.provisioner.tick()
         git_call.assert_not_called()
@@ -1537,7 +1538,7 @@ class GitRelayVisibilityTests(GitRelayBase):
                     for arg in args]
             return real_run_git(args, **kwargs)
 
-        patch = mock.patch.object(cloudrun, "run_git", side_effect=redirect)
+        patch = mock.patch.object(gitrelay, "run_git", side_effect=redirect)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -1550,12 +1551,12 @@ class GitRelayVisibilityTests(GitRelayBase):
                 raise exc
             return subprocess.CompletedProcess(["git"], code, "", stderr)
 
-        return calls, mock.patch.object(cloudrun, "anonymous_ls_remote",
+        return calls, mock.patch.object(gitrelay, "anonymous_ls_remote",
                                         side_effect=run)
 
     def test_public_repository_is_never_pushed_to(self):
         calls, patch = self.fake_ls_remote(code=0)
-        with patch, mock.patch.object(cloudrun, "run_git") as git_call:
+        with patch, mock.patch.object(gitrelay, "run_git") as git_call:
             job, out = self.launch()
         self.assertEqual(calls, [(self.URL, cloudrun.VISIBILITY_TIMEOUT)])
         git_call.assert_not_called()
@@ -1612,7 +1613,7 @@ class GitRelayVisibilityTests(GitRelayBase):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 self.provisioner._visibility.clear()
                 calls, patch = self.fake_ls_remote(**kwargs)
-                with patch, mock.patch.object(cloudrun, "run_git") as git_call:
+                with patch, mock.patch.object(gitrelay, "run_git") as git_call:
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out):
                         env = self.provisioner._push_git_refs(
@@ -1629,7 +1630,7 @@ class GitRelayVisibilityTests(GitRelayBase):
         job = self.store.job(self.submit_git()["id"])
         calls, patch = self.fake_ls_remote(code=0)
         clock = [1000.0]
-        with patch, mock.patch.object(cloudrun, "now", lambda: clock[0]), \
+        with patch, mock.patch.object(gitrelay, "now", lambda: clock[0]), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.provisioner._push_git_refs(job)
             clock[0] += cloudrun.VISIBILITY_TTL - 1
@@ -1643,7 +1644,7 @@ class GitRelayVisibilityTests(GitRelayBase):
         job = self.store.job(self.submit_git()["id"])
         calls, patch = self.fake_ls_remote(exc=subprocess.TimeoutExpired(["git"], 20))
         clock = [1000.0]
-        with patch, mock.patch.object(cloudrun, "now", lambda: clock[0]), \
+        with patch, mock.patch.object(gitrelay, "now", lambda: clock[0]), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.provisioner._push_git_refs(job)
             clock[0] += cloudrun.VISIBILITY_UNKNOWN_TTL - 1
@@ -1658,7 +1659,7 @@ class GitRelayVisibilityTests(GitRelayBase):
         for url in ("git@github.com:o/r.git", "ssh://git@github.com/o/r.git",
                     "/srv/git/r.git", "file:///srv/git/r.git"):
             with self.subTest(url=url):
-                with mock.patch.object(cloudrun, "anonymous_ls_remote") as check:
+                with mock.patch.object(gitrelay, "anonymous_ls_remote") as check:
                     self.assertEqual(cloudrun.repo_visibility(url)[0],
                                      cloudrun.UNCHECKED)
                 check.assert_not_called()
@@ -1682,7 +1683,7 @@ class AnonymousLsRemoteTests(unittest.TestCase):
                     "CALLTABLE_GIT_TOKEN": "tok", "XDG_CONFIG_HOME": "/home/x/.config"}
         result = subprocess.CompletedProcess(["git"], 0, "", "")
         with mock.patch.dict(os.environ, polluted), \
-                mock.patch.object(cloudrun, "run_bounded",
+                mock.patch.object(gitrelay, "run_bounded",
                                   return_value=result) as run:
             cloudrun.anonymous_ls_remote("https://git.example.invalid/o/r.git")
         argv = run.call_args.args[0]
@@ -1804,8 +1805,8 @@ class GitRelayRuleEnforcementTests(GitRelayBase):
 
     def test_hub_ignores_an_ssh_url(self):
         self.write_git({"url": "git@github.com:o/demo.git"})
-        with mock.patch.object(cloudrun, "run_git") as git_call, \
-                mock.patch.object(cloudrun, "anonymous_ls_remote") as check:
+        with mock.patch.object(gitrelay, "run_git") as git_call, \
+                mock.patch.object(gitrelay, "anonymous_ls_remote") as check:
             job, out = self.launch()
         git_call.assert_not_called()
         check.assert_not_called()
@@ -1814,8 +1815,8 @@ class GitRelayRuleEnforcementTests(GitRelayBase):
 
     def test_unchecked_network_url_is_refused_even_if_validation_is_bypassed(self):
         self.write_git({"url": "git@github.com:o/demo.git"})
-        with mock.patch.object(cloudrun.GitRelay, "validate"), \
-                mock.patch.object(cloudrun, "run_git") as git_call:
+        with mock.patch.object(gitrelay.GitRelay, "validate"), \
+                mock.patch.object(gitrelay, "run_git") as git_call:
             job, out = self.launch()
         git_call.assert_not_called()
         self.assertIn("only http(s) URLs can be checked", out)
@@ -1825,7 +1826,7 @@ class GitRelayRuleEnforcementTests(GitRelayBase):
     def test_token_in_url_never_reaches_the_launch(self):
         token = "ghp_SECRETTOKEN123"
         self.write_git({"url": f"https://{token}@github.com/o/demo.git"})
-        with mock.patch.object(cloudrun, "run_git") as git_call:
+        with mock.patch.object(gitrelay, "run_git") as git_call:
             job, out = self.launch()
         git_call.assert_not_called()
         self.assertNotIn(token, out)
@@ -1873,7 +1874,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
                 seen.append((row["git_refs"], kwargs["timeout"]))
             return real(args, **kwargs)
 
-        with mock.patch.object(cloudrun, "run_git", side_effect=spy):
+        with mock.patch.object(gitrelay, "run_git", side_effect=spy):
             job, _ = self.launch()
         self.assertEqual(len(seen), 1)
         self.assertNotEqual(seen[0][0], "")
@@ -1889,7 +1890,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
                 raise cloudrun.CloudRunError("git push timed out after 120s")
             return result
 
-        with mock.patch.object(cloudrun, "run_git",
+        with mock.patch.object(gitrelay, "run_git",
                                side_effect=applied_then_timed_out):
             job, out = self.launch()
         self.assertIn("falling back to hub bundles", out)
@@ -1912,7 +1913,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
                 raise cloudrun.CloudRunError("! [remote rejected] .../base")
             return real(args, **kwargs)
 
-        with mock.patch.object(cloudrun, "run_git", side_effect=head_only):
+        with mock.patch.object(gitrelay, "run_git", side_effect=head_only):
             job, _ = self.launch()
         self.assertEqual(len(self.remote_refs()), 1)
         out = self.close(job)
@@ -1930,7 +1931,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
                 raise cloudrun.CloudRunError("remote ref does not exist")
             return real(args, **kwargs)
 
-        with mock.patch.object(cloudrun, "run_git", side_effect=spy):
+        with mock.patch.object(gitrelay, "run_git", side_effect=spy):
             self.provisioner._cleanup_git_refs("cloudrun")
         # 删除报错 → ls-remote 核对（远端没有这个 ref）→ 视为已删。
         self.assertEqual(timeouts, [("push", cloudrun.GIT_DELETE_TIMEOUT),
@@ -1952,7 +1953,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
             return real(args, **kwargs)
 
         out = io.StringIO()
-        with mock.patch.object(cloudrun, "run_git", side_effect=spy), \
+        with mock.patch.object(gitrelay, "run_git", side_effect=spy), \
                 contextlib.redirect_stdout(out):
             self.provisioner._cleanup_git_refs("cloudrun")
         dead_pushes = [c for c in calls if c[0] == "push" and dead in c]
@@ -1962,7 +1963,7 @@ class GitRelayCleanupSafetyTests(GitRelayBase):
         self.assertEqual(pending, {f"job-dead-{i}" for i in range(3)})
         # 退避期内再来一轮：死远端一次都不碰
         calls.clear()
-        with mock.patch.object(cloudrun, "run_git", side_effect=spy):
+        with mock.patch.object(gitrelay, "run_git", side_effect=spy):
             self.provisioner._cleanup_git_refs("cloudrun")
         self.assertEqual(calls, [])
 
@@ -2049,7 +2050,7 @@ class ProcessGroupTimeoutTests(unittest.TestCase):
     def test_run_git_timeout_kills_the_transport_child(self):
         started = time.time()
         with mock.patch.dict(os.environ, {"PATH": self.path}):
-            with self.assertRaises(cloudrun.CloudRunError) as ctx:
+            with self.assertRaises(gitrelay.ProviderError) as ctx:
                 cloudrun.run_git(["push", "x"], cwd=self.root, timeout=5)
         self.assertIn("timed out", str(ctx.exception))
         self.assertLess(time.time() - started, 20)
@@ -2057,7 +2058,7 @@ class ProcessGroupTimeoutTests(unittest.TestCase):
 
     def test_visibility_timeout_kills_the_transport_child(self):
         with mock.patch.dict(os.environ, {"PATH": self.path}), \
-                mock.patch.object(cloudrun, "VISIBILITY_TIMEOUT", 5):
+                mock.patch.object(gitrelay, "VISIBILITY_TIMEOUT", 5):
             verdict, detail = cloudrun.repo_visibility("https://git.example.invalid/r")
         self.assertEqual(verdict, cloudrun.UNKNOWN)
         self.assertIn("timed out", detail)
@@ -2093,7 +2094,7 @@ class GitRelayGiveUpTests(GitRelayBase):
                          ended + cloudrun.GIT_CLEANUP_MAX_AGE - 3600)
         clock = [ended + cloudrun.GIT_CLEANUP_MAX_AGE + 1]
         out = io.StringIO()
-        with mock.patch.object(cloudrun, "now", lambda: clock[0]), \
+        with mock.patch.object(gitrelay, "now", lambda: clock[0]), \
                 contextlib.redirect_stdout(out):
             self.provisioner._cleanup_git_refs("cloudrun")
         text = out.getvalue()
@@ -2116,7 +2117,7 @@ class GitRelayGiveUpTests(GitRelayBase):
                          {"job-young"})
         # 放弃之后不再碰它
         clock[0] += cloudrun.GIT_CLEANUP_RETRY + 1
-        with mock.patch.object(cloudrun, "now", lambda: clock[0]), \
+        with mock.patch.object(gitrelay, "now", lambda: clock[0]), \
                 mock.patch.object(self.provisioner, "_delete_remote_refs",
                                   side_effect=cloudrun.CloudRunError("down")) as delete, \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -2126,7 +2127,7 @@ class GitRelayGiveUpTests(GitRelayBase):
     def test_reachable_old_row_is_still_deleted_normally(self):
         ended = 1_000_000.0
         self.pending_row("job-ok", str(self.remote), ended)
-        with mock.patch.object(cloudrun, "now",
+        with mock.patch.object(gitrelay, "now",
                                lambda: ended + cloudrun.GIT_CLEANUP_MAX_AGE * 3), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.provisioner._cleanup_git_refs("cloudrun")
@@ -2140,7 +2141,7 @@ class GitRelayOffTests(GitRelayBase):
         return None
 
     def test_without_cloudrun_git_nothing_changes(self):
-        with mock.patch.object(cloudrun, "run_git") as git_call:
+        with mock.patch.object(gitrelay, "run_git") as git_call:
             job, out = self.launch()
             self.close(job)
         git_call.assert_not_called()

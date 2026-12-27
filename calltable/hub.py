@@ -35,6 +35,7 @@ from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
                  TERMINAL, IdempotencyConflict, Store)
 from .profiles import (Profile, find_profile, load_profiles, match_rule,
                        resolve_job)
+from .provider import ProviderManager
 from .util import (KEY_RE, MAX_ARTIFACT_PATTERNS, ON_DEMAND_STATUS_READY,
                    artifact_pattern_problem, iso, json_dumps, now,
                    parse_duration, validate_job_metadata, valid_project_name,
@@ -62,7 +63,7 @@ MAX_JOB_WEBHOOKS = 10
 IDEMPOTENCY_RE = KEY_RE
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
-                "idempotency", "queue_hold", "exec_attach", "cloudrun",
+                "idempotency", "queue_hold", "exec_attach", "cloudrun", "providers",
                 "base_check", "job_context", "supersede", "capture_diff"]
 
 
@@ -84,7 +85,7 @@ class BaseNotMerged(ValueError):
 
 class Hub:
     def __init__(self, config: Config, store: Store | None = None, *,
-                 cloudrun_api=None):
+                 cloudrun_api=None, provider_apis: dict | None = None):
         self.config = config
         #: 连接上读写停顿的时限（见 Handler.setup）。启动时就读出来，而且在打开
         #: 数据库之前：配置写错了要在这里报错，不是等每来一条连接才在处理线程里炸。
@@ -126,7 +127,6 @@ class Hub:
         self._thick_guard = threading.Lock()
         self._stop = threading.Event()
         self._janitor: threading.Thread | None = None
-        self._cloudrun_thread: threading.Thread | None = None
         self._webhooks: WebhookDispatcher | None = None
         self._warned: set[str] = set()
         self.keep_ref_seconds = int(config.raw.get("keep_ref_days", 14) * 86400)
@@ -141,22 +141,25 @@ class Hub:
                                "hosts; it will never receive jobs")
             providers = [member for member in members
                          if member in config.hosts
-                         and config.hosts[member].provider == "cloudrun"]
+                         and config.hosts[member].ephemeral]
             if len(providers) > 1:
-                self.warn(f"group {group} lists several cloudrun hosts "
+                kinds = sorted({config.hosts[member].provider
+                                for member in providers})
+                kind = kinds[0] if len(kinds) == 1 else "on-demand"
+                self.warn(f"group {group} lists several {kind} hosts "
                            f"({', '.join(providers)}); a job keeps only the first "
                            "one its project has a profile for")
         # hub 重启：遗留 running 任务进入「待对账」，由心跳或超时回收。
         self.store.mark_running_for_reconcile()
         # 排队中带 hold 的号从现在起重新计时：停机期间心跳送不进来。
         self.store.grant_hold_grace()
-        # 按需拉起的 provider 主机（Cloud Run）。没有配置就完全不加载。
-        self.cloudrun = None
-        if any(spec.provider == "cloudrun" for spec in config.hosts.values()):
-            from .cloudrun import Provisioner
-            self.cloudrun = Provisioner(self, api=cloudrun_api)
+        # 按需拉起的 provider 主机；只加载配置里用到的。
+        apis = dict(provider_apis or {})
+        if cloudrun_api is not None:
+            apis["cloudrun"] = cloudrun_api
+        self.providers = ProviderManager(self, apis)
         for name, spec in config.hosts.items():
-            if spec.provider not in ("static", "cloudrun"):
+            if spec.provider != "static" and not spec.ephemeral:
                 self.warn(f"host {name} has unknown provider {spec.provider!r}; "
                            "it is treated as a static host")
         if self.config.webhook_urls and not self.config.webhook_secret:
@@ -169,22 +172,17 @@ class Hub:
             self._janitor = threading.Thread(target=self._janitor_loop,
                                              daemon=True, name="hub-janitor")
             self._janitor.start()
-        self.start_cloudrun()
+        self.providers.start()
         self.start_webhooks()
 
-    def start_cloudrun(self) -> None:
-        """Cloud Run 的拉起 / 对账单独一个线程，不放在 janitor 里。
+    @property
+    def cloudrun(self):
+        """Cloud Run provider；没有配置时是 None。"""
+        return self.providers.get("cloudrun")
 
-        每次 gcloud 调用最长等 120s，而且是串行的（每个活跃 execution 一次
-        describe、每个排队任务一次 execute）。gcloud 变慢或卡住时只拖住这个
-        线程，常驻主机的失联回收、排队超时和保留期清理照常按 janitor 的节奏跑。
-        没有 cloudrun 主机就不起线程。
-        """
-        if self.cloudrun is None or self._cloudrun_thread is not None:
-            return
-        self._cloudrun_thread = threading.Thread(
-            target=self._cloudrun_loop, daemon=True, name="hub-cloudrun")
-        self._cloudrun_thread.start()
+    @property
+    def _cloudrun_thread(self) -> threading.Thread | None:
+        return self.providers.threads.get("cloudrun")
 
     def start_webhooks(self) -> None:
         """后台投递线程：不阻塞调度；单独抽出来方便测试直接调 run_once。"""
@@ -246,26 +244,21 @@ class Hub:
             except Exception as exc:  # pragma: no cover - 常驻兜底
                 print(f"[hub] janitor: {type(exc).__name__}: {exc}", flush=True)
 
-    def _cloudrun_loop(self) -> None:
-        # 节奏与 janitor 相同；tick 自己有单飞锁，两轮不会重叠。
-        while not self._stop.wait(self.config.janitor_interval):
-            self.cloudrun_once()
-
     def cloudrun_once(self) -> None:
-        """跑一轮 Cloud Run 对账 + 拉起（测试可直接调用）。"""
-        if self.cloudrun is None:
-            return
-        try:
-            self.cloudrun.tick()
-        except Exception as exc:  # pragma: no cover - 兜底
-            print(f"[hub] cloudrun: {type(exc).__name__}: {exc}", flush=True)
+        """只跑一轮 Cloud Run 对账 + 拉起（测试可直接调用）。"""
+        if self.cloudrun is not None:
+            self.providers.tick(self.cloudrun)
+
+    def providers_once(self) -> None:
+        """每个按需 provider 各跑一轮对账 + 拉起（测试可直接调用）。"""
+        self.providers.tick_all()
 
     def ephemeral_hosts(self) -> list[str]:
         return [name for name, spec in self.config.hosts.items()
-                if spec.provider == "cloudrun"]
+                if spec.ephemeral]
 
     def janitor_once(self) -> None:
-        # 不在这里调 gcloud：Cloud Run 的 tick 在自己的线程里（start_cloudrun）。
+        # 不在这里调云端 API：按需 provider 的 tick 在自己的线程里。
         for job in self.store.reap_stale_hosts(skip_hosts=self.ephemeral_hosts()):
             print(f"[hub] reaped {job['id']}: {job.get('error', '')}", flush=True)
         for job in self.store.reap_queue_holds():
@@ -575,10 +568,10 @@ class Hub:
 
     def _group_targets(self, group: str, project: str,
                        members: list[str]) -> list[str]:
-        """组任务的目标：provider 主机（Cloud Run）只有在项目为它单独写了
+        """组任务的目标：按需 provider 主机只有在项目为它单独写了
         ``<project>@<该主机>`` profile（且不是 unsupported）时才保留。
 
-        没有镜像 / job 定义的项目溢出到 Cloud Run 只会拉起失败；通配 profile
+        没有为它准备镜像 / 模板的项目溢出过去只会拉起失败；通配 profile
         （``<project>@*``、``*@<host>``）不算数。直接写 ``--host <provider 主机>``
         的提交不经过这里，行为不变。
 
@@ -595,7 +588,7 @@ class Hub:
         provider_kept = False
         for member in members:
             spec = self.config.hosts.get(member)
-            if spec is not None and spec.provider == "cloudrun":
+            if spec is not None and spec.ephemeral:
                 if provider_kept or not self._has_host_profile(project, member):
                     dropped.append(f"{member} (no {project}@{member} profile)")
                     continue
@@ -742,26 +735,30 @@ class Hub:
 
     # ------------------------------------------------------------ 心跳对账
     def hosts_view(self) -> list[dict]:
-        """对外展示的主机列表：按需主机（Cloud Run）没有常驻心跳，
+        """对外展示的主机列表：按需主机没有常驻心跳，
         ``online`` 与 ``status`` 反映它现在能不能接任务及不可用原因。"""
         hosts = self.store.hosts()
-        if self.cloudrun is None:
-            return hosts
         at = now()
         for host in hosts:
-            if host["name"] in self.cloudrun.settings:
-                info = self.cloudrun.host_state(host["name"], at=at)
+            provider = self.providers.provider_of(host["name"])
+            if provider is not None:
+                info = provider.host_state(host["name"], at=at)
                 status = info["status"]
                 host["on_demand"] = True
                 host["status"] = status
                 host["online"] = status == ON_DEMAND_STATUS_READY
-                host["cloudrun"] = {
+                host["provider"] = provider.provider_name
+                host["provider_display"] = provider.display_name
+                host["provider_state"] = {
                     "month_spend_usd": info["month_spend_usd"],
                     "monthly_budget_usd": info["monthly_budget_usd"],
                     "on_budget_exceeded": info["on_budget_exceeded"],
                     "cooldown_until": info["cooldown_until"],
                     "cooldown_reason": info["cooldown_reason"],
                 }
+                if provider.provider_name == "cloudrun":
+                    # 0.3 的 CLI / 看板 / 脚本读这个字段。
+                    host["cloudrun"] = dict(host["provider_state"])
         return hosts
 
     def heartbeat(self, host: str, worker: str, running: list[str],
@@ -1270,9 +1267,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"hosts": self.hub.hosts_view(),
                                         "groups": self.hub.config.groups})
             if path == "/api/cloudrun":
+                # 旧接口：等同 /api/providers?provider=cloudrun，但不带
+                # provider / display_name 字段，保持 0.3 的形状。
                 summary = (self.hub.cloudrun.summary()
                            if self.hub.cloudrun is not None else {})
                 return self._json(200, {"hosts": summary})
+            if path == "/api/providers":
+                name = (self.query.get("provider") or [""])[0]
+                return self._json(200, {
+                    "hosts": self.hub.providers.summary(name or None)})
             if path == "/api/groups":
                 return self._json(200, {"groups": self.hub.config.groups,
                                         "hosts": self.hub.hosts_view()})

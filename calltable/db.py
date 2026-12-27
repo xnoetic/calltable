@@ -186,7 +186,7 @@ CREATE TABLE IF NOT EXISTS idempotency (
 );
 CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency(created);
 
--- Cloud Run provider：每个任务一次 job execution，用来对账和估算月度花费。
+-- 按需 provider：每个任务一次云端执行，用来对账和估算月度花费。
 CREATE TABLE IF NOT EXISTS cloud_executions (
     job_id     TEXT PRIMARY KEY,
     host       TEXT NOT NULL,
@@ -229,6 +229,8 @@ MIGRATIONS = [
     ("jobs", "idempotency_key", "TEXT NOT NULL DEFAULT ''"),
     # Cloud Run 经 git 中转：hub 推到远端仓库、待任务结束后删除的临时 ref（JSON）。
     ("cloud_executions", "git_refs", "TEXT NOT NULL DEFAULT ''"),
+    # 根盘按容量计费的 provider 用它估算花费（Cloud Run 恒为 0）。
+    ("cloud_executions", "disk_gib", "REAL NOT NULL DEFAULT 0"),
     # 溢出组：claim 前的锁模板（JSON，``{host}`` 未展开）；空串表示没记录。
     # provider 主机拉起失败把任务放回队列时用它还原锁。
     ("jobs", "lock_templates", "TEXT NOT NULL DEFAULT ''"),
@@ -1347,7 +1349,8 @@ class Store:
                 "WHERE id=?", (worker, job_id))
             self.conn.execute(
                 "UPDATE cloud_executions SET attached=COALESCE(attached, ?), "
-                "last_seen=?, state=CASE WHEN state IN ('launching','launched') "
+                "last_seen=?, state=CASE WHEN state IN "
+                "('launching','creating','launched') "
                 "THEN 'attached' ELSE state END WHERE job_id=?",
                 (ts, ts, job_id))
             self.conn.execute("UPDATE hosts SET last_seen=? WHERE name=?",
@@ -1355,14 +1358,24 @@ class Store:
         return self.job(job_id)
 
     def cloud_record_launch(self, job_id: str, host: str, *, cloud_job: str,
-                            vcpu: float, memory_gib: float,
+                            vcpu: float, memory_gib: float, disk_gib: float = 0.0,
                             launched: float | None = None) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO cloud_executions(job_id, host, cloud_job, "
-                "vcpu, memory_gib, launched, state) VALUES(?,?,?,?,?,?,'launching')",
+                "vcpu, memory_gib, disk_gib, launched, state) "
+                "VALUES(?,?,?,?,?,?,?,'launching')",
                 (job_id, host, cloud_job, float(vcpu), float(memory_gib),
+                 float(disk_gib),
                  launched if launched is not None else now()))
+
+    def cloud_mark_launched(self, job_id: str, execution: str) -> None:
+        """记下实例名；执行器可能抢先 attach 了，那就不把状态退回 launched。"""
+        with self.lock:
+            self.conn.execute(
+                "UPDATE cloud_executions SET execution=?, state=CASE WHEN "
+                "attached IS NULL THEN 'launched' ELSE state END WHERE job_id=?",
+                (execution, job_id))
 
     def cloud_update(self, job_id: str, **fields) -> None:
         allowed = {"execution", "state", "ended", "note", "attached", "last_seen",

@@ -16,7 +16,8 @@ DEFAULT_HUB_URL = "http://127.0.0.1:8091"
 #: 可选的 tailnet 名；留空表示不做 tailnet 归属检查（纯 HTTP/HTTPS + token 也能用）。
 DEFAULT_OWNER_TAILNET = ""
 DEFAULT_DATA_SUBDIR = ".calltable"
-#: 执行器一次一任务、由 hub 按需拉起的 provider（见 ``calltable/cloudrun.py``）。
+#: 执行器一次一任务、由 hub 按需拉起的 provider。与
+#: ``calltable/provider.py`` 的 ``DRIVER_MODULES`` 一致。
 EPHEMERAL_PROVIDERS = ("cloudrun",)
 
 
@@ -53,9 +54,9 @@ class HostSpec:
     labels: list[str] = field(default_factory=list)
     note: str = ""
     #: ``"static"``（默认，常驻执行器）或 ``"cloudrun"``（按需拉起的 Cloud Run
-    #: job 执行）。见 ``calltable/cloudrun.py``。
+    #: job 执行）等按需 provider。见 ``calltable/provider.py``。
     provider: str = "static"
-    #: provider 专属配置（``provider == "cloudrun"`` 时是 Cloud Run 设置）。
+    #: provider 专属配置（``hosts.<name>.<provider>``）。
     provider_config: dict = field(default_factory=dict)
     #: 这台主机自己的资源档位（``hosts.<name>.resource_defaults``），按 slot、
     #: 按键覆盖 hub 级 ``resource_defaults``。只含配置里写了的键。
