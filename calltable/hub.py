@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import RULES_CLIENT_VERSION, __version__, gitops
+from .changes import CAPTURE_MODES
 from .config import Config
 from .dashboard import render_page
 from .db import (FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_CONFLICT,
@@ -62,7 +63,7 @@ IDEMPOTENCY_RE = KEY_RE
 #: 0.3 新增能力的自述（客户端据此判断是否降级）。
 CAPABILITIES = ["queue_eta", "wait_longpoll", "events_sse", "webhooks",
                 "idempotency", "queue_hold", "exec_attach", "cloudrun",
-                "base_check", "job_context", "supersede"]
+                "base_check", "job_context", "supersede", "capture_diff"]
 
 
 class BaseNotMerged(ValueError):
@@ -470,6 +471,7 @@ class Hub:
         webhooks = self._job_webhooks(body)
         hold_seconds = self._job_hold_seconds(body)
         artifact_patterns = self._job_artifact_patterns(body)
+        capture_diff = self._job_capture_diff(body)
         idempotency = self._job_idempotency(
             body, project=project, host=host, cmd=cmd,
             sha=str(body.get("sha") or ""),
@@ -478,7 +480,8 @@ class Hub:
             dirty=bool(body.get("dirty")), slot=slot, locks=locks,
             timeout=timeout, issue_url=meta["issue_url"],
             pr_url=meta["pr_url"], description=meta["description"],
-            note=meta["note"], artifact_patterns=artifact_patterns)
+            note=meta["note"], artifact_patterns=artifact_patterns,
+            capture_diff=capture_diff)
         supersede = self._job_supersede(body)
         job = self.store.create_job(
             project=project, host=host, slot=slot, locks=locks, cmd=cmd,
@@ -497,7 +500,7 @@ class Hub:
             timeout=timeout, bundle_id=bundle_id, group_name=group_name,
             targets=targets, webhooks=webhooks, hold_seconds=hold_seconds,
             idempotency=idempotency, artifact_patterns=artifact_patterns,
-            supersede=supersede)
+            supersede=supersede, capture_diff=capture_diff)
         return job
 
     def _check_base_merged(self, project: str, sha: str, base_ref: str,
@@ -553,6 +556,14 @@ class Hub:
                 raise ValueError(f"artifact_patterns[{index}] {problem}")
             patterns.append(pattern)
         return patterns
+
+    @staticmethod
+    def _job_capture_diff(body: dict) -> str:
+        mode = body.get("capture_diff") or ""
+        if mode and mode not in CAPTURE_MODES:
+            raise ValueError("capture_diff must be one of "
+                             + ", ".join(CAPTURE_MODES))
+        return mode
 
     def _group_targets(self, group: str, project: str,
                        members: list[str]) -> list[str]:
@@ -684,8 +695,8 @@ class Hub:
                          slot: str, locks: list[str], timeout: int,
                          issue_url: str, pr_url: str, description: str,
                          note: str,
-                         artifact_patterns: list[str] | None = None
-                         ) -> dict | None:
+                         artifact_patterns: list[str] | None = None,
+                         capture_diff: str = "") -> dict | None:
         key = str(body.get("idempotency_key") or "").strip()
         if not key:
             return None
@@ -702,6 +713,8 @@ class Hub:
             code_identity = "commit:" + sha
         extra = ({} if artifact_patterns is None
                  else {"artifact_patterns": list(artifact_patterns)})
+        if capture_diff:
+            extra["capture_diff"] = capture_diff
         fingerprint = submission_fingerprint(
             project=project, host=host, cmd=list(cmd), base_ref=base_ref,
             dirty=bool(dirty), code_identity=code_identity, slot=slot,

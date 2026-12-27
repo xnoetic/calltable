@@ -582,6 +582,7 @@ ct run    snapshot the worktree and submit a job
           --idempotency-key KEY (0.3: retries reuse one ticket)
           --supersede-key KEY [--supersede queued|all]
             (cancel older jobs with the same key, project and --host)
+          --capture-diff[=always] (send changed files back for ct apply)
           --hold-while-alive [--hold-timeout 180s] (0.3: cancel if the
             client stops heartbeating while queued)
           --dry-run (print every effective value and its source, submit nothing)
@@ -589,6 +590,7 @@ ct run    snapshot the worktree and submit a job
 ct ls [--running|--queued] [--json]
 ct show <id> | ct logs <id> -f | ct cancel <id>
 ct wait <id> [--until started|done] [--timeout 2h]
+ct apply <id> [--stat|--dry-run] [--branch NAME]
 ct hosts [--json] | ct drain <host> | ct undrain <host>
 ct seed --project P --from <checkout> [--mirror-root DIR]
 ct doctor [--json] | ct setup | ct self-update | ct dashboard
@@ -677,6 +679,35 @@ instead of leaving a ghost in line. Heartbeats continue while the client is
 retrying a hub that is down, and a restarted hub restarts the hold clock of the
 tickets in its queue, so an outage does not cost the ticket. Off by default;
 running jobs are never reaped by the hold.
+
+### Bringing changes back: `ct apply`
+
+By default a job only returns its verdict, log and artifacts. With
+`ct run --capture-diff` the executor also compares the checkout with the
+submitted code after the command succeeds and stores the difference as the
+artifact `.calltable/changes.patch`: edited, deleted and new files that
+`.gitignore` does not exclude, including binary files, file modes and commits
+made by the job. Use it for snapshots that must be rendered on Linux, code
+generators, or a coding agent run as a job. `--capture-diff=always` also captures
+after a failure, timeout or cancellation. Write the value with `=`, and put the
+bare flag before another option or `--`, not directly before a task name.
+
+```bash
+ct run --host linuxbox --capture-diff --wait --description "update snapshots" -- npm run test:update
+ct apply <job-id> --stat      # list what the job changed
+ct apply <job-id> --dry-run   # run every check, change nothing
+ct apply <job-id>             # write to the working tree, unstaged
+ct apply <job-id> --branch linux-snapshots   # commit to a new branch instead
+```
+
+`ct apply` writes to the working tree only if its content is exactly what the job
+ran on, and it never overwrites an ignored file. If you kept editing in the
+meantime it refuses and changes nothing; `--branch` then puts the result on a new
+branch on top of the submitted commit, without checking it out, and you merge it
+with git. The patch is replayed first and must reproduce the tree the job
+produced. Limits: 64 MiB per patch and two minutes to capture; a failed capture
+adds a note to the job's `error` and does not change its result. The executor
+must support the feature too. Details: spec §4.7.
 
 ## For AI agents
 

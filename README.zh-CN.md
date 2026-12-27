@@ -370,6 +370,7 @@ ct run    给工作区做快照并提交任务
           --idempotency-key KEY（0.3：重试复用同一个号）
           --supersede-key KEY [--supersede queued|all]
             （取消同 key、同项目、同 --host 的旧任务）
+          --capture-diff[=always]（把改动的文件回传给 ct apply）
           --hold-while-alive [--hold-timeout 180s]（0.3：排队期间客户端
             停止心跳就取消）
           --dry-run（打印每个生效的值和它的来源，不提交）
@@ -377,6 +378,7 @@ ct run    给工作区做快照并提交任务
 ct ls [--running|--queued] [--json]
 ct show <id> | ct logs <id> -f | ct cancel <id>
 ct wait <id> [--until started|done] [--timeout 2h]
+ct apply <id> [--stat|--dry-run] [--branch NAME]
 ct hosts [--json] | ct drain <host> | ct undrain <host>
 ct seed --project P --from <checkout> [--mirror-root DIR]
 ct doctor [--json] | ct setup | ct self-update | ct dashboard
@@ -409,6 +411,20 @@ ct cloudrun status | bootstrap | image --project P | jobs --project P   (--apply
 ### 排队心跳 (0.3)
 
 `ct run --hold-while-alive` 要求号在排队期间持续收到心跳。`ct wait` 会自动发；agent 会话被丢下不管，心跳就停了，hub 会取消这个排队中的号（退出码 `-2`，原因写在 `error` 里），而不是让它像幽灵一样一直占着队。hub 短暂不可用时客户端仍在重试，也就仍在发心跳；hub 重启后，排队中的号从重启那一刻重新计时，停机不会丢掉这个号。默认关闭；运行中的任务不会因为这个机制被回收。
+
+### 把改动拿回来：`ct apply`
+
+默认情况下任务只返回结果、日志和产物。加上 `ct run --capture-diff`，命令成功后执行器还会把检出和提交的代码做对比，差异存成产物 `.calltable/changes.patch`：包含修改、删除和新增的文件（`.gitignore` 排除的不算），也包含二进制文件、权限位和任务自己做的提交。适合必须在 Linux 上渲染的快照、代码生成，或者把编码 agent 当任务跑。`--capture-diff=always` 在失败、超时、取消后也捕获。取值要用 `=` 写；不带值时放在别的选项或 `--` 前面，不要紧挨着任务名。
+
+```bash
+ct run --host linuxbox --capture-diff --wait --description "更新快照" -- npm run test:update
+ct apply <job-id> --stat      # 列出任务改了什么
+ct apply <job-id> --dry-run   # 做完所有检查，不改任何东西
+ct apply <job-id>             # 写进工作区，不暂存
+ct apply <job-id> --branch linux-snapshots   # 改为提交到一个新分支
+```
+
+只有工作区内容和任务跑的那份完全一致时，`ct apply` 才写工作区；它也不会覆盖被忽略的文件。如果这期间你又改了代码，它会拒绝，什么都不动；这时用 `--branch` 把结果放到新分支上（基于提交的那份代码，不切换过去），再用 git 合并。应用前会先重放一遍补丁，得到的 tree 必须和任务产生的一致。上限：补丁 64 MiB，捕获 2 分钟；捕获失败只在任务的 `error` 里加一句说明，不改变任务结果。执行器也要升级到支持这个功能的版本。详见 spec §4.7。
 
 ## 给 AI agent 用
 

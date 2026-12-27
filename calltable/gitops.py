@@ -146,6 +146,12 @@ def snapshot_commit(repo: Path, message: str = "calltable snapshot") -> tuple[st
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def commit_tree(repo: Path, tree: str, parent: str, message: str) -> str:
+    """用现成的 tree 建一个提交，返回 sha；不动任何 ref、index 和工作区。"""
+    return git(["commit-tree", tree, "-p", parent, "-m", message], cwd=repo,
+               env=_identity_env(repo)).stdout.strip()
+
+
 def candidates(repo: Path, limit: int = 200) -> list[str]:
     """本地可能已被 hub 拥有的提交，按从新到旧。"""
     out = git(["rev-list", f"--max-count={limit}", "HEAD"], cwd=repo, check=False)

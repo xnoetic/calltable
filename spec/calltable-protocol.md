@@ -273,6 +273,7 @@ Request gains three optional members plus one header:
 | `supersede_key` | string | cancel older unfinished jobs with the same key, project and requested host (§8.1) |
 | `supersede` | string | `queued` (default) or `all`; only valid together with `supersede_key` |
 | `artifact_patterns` | array of strings | worktree-relative artifact globs from the repository declaration; replace the profile's `artifacts` for this job, echoed on the job (`null` when absent). At most 100 patterns, each at most 256 characters with at most 4 runs of `*`. See [`repo-declaration.md`](repo-declaration.md) |
+| `capture_diff` | string | send the changes the command made to the checkout back as an artifact (§4.7): `success` (only when the job succeeds) or `always` (also after a failure, timeout or cancellation); empty or absent disables it. Echoed on the job; any other value is `400` |
 | `issue_url` | string | HTTP/HTTPS URL of the issue this job works on (at most 2048 chars; PR/MR URLs are rejected here). Required together with `pr_url` / `description`: at least one of `issue_url`, `pr_url`, or `description` must be non-empty |
 | `pr_url` | string | HTTP/HTTPS URL of the pull/merge request this job verifies (at most 2048 chars; issue URLs are rejected here) |
 | `description` | string | natural-language description of what this job is for (at most 500 chars; must contain alphanumeric/word characters). Required when neither `issue_url` nor `pr_url` is provided; replaces legacy `label` |
@@ -414,6 +415,36 @@ The dashboard snapshot. Besides `hosts`, `groups`, `group_queue`, `running`,
   `{"succeeded": 104, "failed": 3}`. Statuses with no jobs are omitted. The
   dashboard passes the viewer's local midnight. A value that is not a finite,
   non-negative number is answered with `400`.
+
+### 4.7 Captured changes (`capture_diff`)
+
+After the command ends and the artifacts are collected, the executor compares the
+checkout with the submitted `sha` and uploads the difference as the artifact
+`.calltable/changes.patch`. It is stored, hashed and expired like any other
+artifact. New files count unless the repository's `.gitignore` files exclude
+them. A withdrawn job, or one that ended before its command started, captures
+nothing. A capture that fails, takes longer than 120 s or produces more than
+64 MiB adds a note to `error`; `status` and `exit_code` do not change.
+
+The artifact is a `git diff --binary --full-index` patch after a header that
+`git apply` skips. A job that changed nothing uploads the header alone:
+
+```
+calltable-diff: 1
+job: <job id>
+base-commit: <sha>
+base-tree: <tree of sha>
+result-tree: <tree of the checkout after the command>
+```
+
+A consumer must reject an unknown `calltable-diff` version, and should apply the
+patch to `base-tree` in a temporary index and require `result-tree` before it
+writes anything. `ct apply` does this, and writes to a working tree only when its
+content equals `base-tree`.
+
+The executor does not run git with the checkout's own `.git`: the command can
+edit that configuration, and git would execute programs named there. Health
+advertises the `capture_diff` capability.
 
 ## 5. Waiting: long poll and SSE
 
@@ -584,6 +615,7 @@ makes ticket taking safe to retry.
   such a hub is upgraded, a retry (same key) of a submission that declared
   artifacts is answered with `409` rather than as a replay; see
   [`repo-declaration.md`](repo-declaration.md) §5.
+* `capture_diff` is part of the fingerprint when set.
 
 ### 8.1 Superseding older jobs (`supersede` capability)
 
@@ -631,6 +663,8 @@ nothing changes.
     print a warning and continue (the old hub ignores the fields).
   * `artifact_patterns` (repository declaration): not echoed → the client
     warns that the declared artifacts are not collected.
+  * `capture_diff`: not echoed → the client warns that the changes will be
+    lost. An executor that predates it runs the job and captures nothing.
 * 0.2 client against a 0.3 hub: extra response fields are ignored by the old
   client; `slot`/`locks`/`timeout` handling is unchanged.
 

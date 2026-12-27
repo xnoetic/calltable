@@ -233,6 +233,8 @@ MIGRATIONS = [
     # 仓库声明 .calltable.json 的产物 glob（JSON 数组）；空串表示没声明，
     # 沿用 hub profile 的 artifacts。
     ("jobs", "artifact_patterns", "TEXT NOT NULL DEFAULT ''"),
+    # 跑完后回传工作区改动：success / always；空串表示不回传。
+    ("jobs", "capture_diff", "TEXT NOT NULL DEFAULT ''"),
     # 任务上下文：issue/PR URL、无链接时的自然语言任务说明、以及可选备注。
     ("jobs", "issue_url", "TEXT NOT NULL DEFAULT ''"),
     ("jobs", "pr_url", "TEXT NOT NULL DEFAULT ''"),
@@ -696,7 +698,8 @@ class Store:
                    hold_seconds: int = 0,
                    idempotency: dict | None = None,
                    artifact_patterns: list[str] | None = None,
-                   supersede: dict | None = None) -> dict:
+                   supersede: dict | None = None,
+                   capture_diff: str = "") -> dict:
         """创建任务；``idempotency`` = {key, fingerprint, window} 时原子去重。
 
         ``supersede`` = {key, mode} 时在同一个事务里取消同键的旧任务
@@ -728,8 +731,8 @@ class Store:
                            base_sha, dirty, status, created, timeout, bundle_id,
                            group_name, targets, webhooks, hold_seconds,
                            last_hold, idempotency_key, artifact_patterns,
-                           supersede_key)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           supersede_key, capture_diff)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, project, host, slot, json_dumps(locks), json_dumps(cmd),
                      profile, submitter, agent, label, issue_url, pr_url,
                      description, note, sha, base_ref, base_ref_sha,
@@ -740,7 +743,7 @@ class Store:
                      (idempotency or {}).get("key", ""),
                      ("" if artifact_patterns is None
                       else json_dumps(list(artifact_patterns))),
-                     (supersede or {}).get("key", "")))
+                     (supersede or {}).get("key", ""), capture_diff))
                 if bundle_id:
                     self.conn.execute("UPDATE bundles SET job_id=? WHERE id=?",
                                       (job_id, bundle_id))

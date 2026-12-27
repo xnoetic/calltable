@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import shlex
@@ -14,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import __version__, gitops, repoconf
+from . import __version__, changes, gitops, repoconf
 from .client import HubClient, HubError
 from .config import (DEFAULT_HUB_URL, DEFAULT_OWNER_TAILNET, Config,
                      ConfigError, load_config)
@@ -349,6 +350,8 @@ def cmd_run(config: Config, args) -> int:
             print(f"  note={meta['note']}")
         if supersede_key:
             print(f"  supersede={supersede_mode} key={supersede_key}")
+        if getattr(args, "capture_diff", ""):
+            print(f"  capture-diff={args.capture_diff}")
         if not (meta["issue_url"] or meta["pr_url"] or meta["description"]):
             print("  note: submitting without --dry-run requires --issue <url> "
                   "and/or --pr <url>, or --description <text>")
@@ -445,6 +448,8 @@ def cmd_run(config: Config, args) -> int:
             body["supersede"] = supersede_mode
         if artifact_patterns is not None:
             body["artifact_patterns"] = artifact_patterns
+        if getattr(args, "capture_diff", ""):
+            body["capture_diff"] = args.capture_diff
         try:
             job, response_headers = client.request(
                 "POST", "/api/jobs", json_body=body,
@@ -502,6 +507,13 @@ def cmd_run(config: Config, args) -> int:
     for line in _estimate_lines(job):
         print(line)
     _warn_old_hub(args, job, hold_seconds)
+    if getattr(args, "capture_diff", ""):
+        if job.get("capture_diff"):
+            print(f"  capture-diff: when the job is done, preview with "
+                  f"`ct apply {job['id']} --stat`")
+        else:
+            print("warning: hub ignored --capture-diff (upgrade the hub); "
+                  "changes made by the job will be lost", file=sys.stderr)
     if job.get("webhooks"):
         print(f"  notify: {len(job['webhooks'])} webhook(s) on job.started/"
               "job.finished (Standard Webhooks signature)")
@@ -976,6 +988,78 @@ def cmd_show(config: Config, args) -> int:
     return 0
 
 
+def cmd_apply(config: Config, args) -> int:
+    """取回 ``--capture-diff`` 捕获的改动，应用到工作区或一个新分支。"""
+    client = _client(config, args)
+    job = client.get_json(f"/api/jobs/{args.id}")
+    try:
+        artifact = _captured_changes(job)
+        with tempfile.TemporaryDirectory(prefix="calltable-apply-") as tmp:
+            patch = Path(tmp).resolve() / "changes.patch"
+            client.download(f"/api/jobs/{job['id']}/artifacts/"
+                            f"{changes.ARTIFACT_NAME}", patch)
+            with patch.open("rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            if digest != artifact["sha256"]:
+                raise changes.ChangesError("the download does not match its "
+                                           "sha256; try again")
+            header = changes.read_header(patch)
+            if header["base-commit"] != job.get("sha"):
+                raise changes.ChangesError("the captured changes belong to "
+                                           "another commit")
+            return _apply_changes(args, job, patch, header)
+    except (changes.ChangesError, gitops.GitError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _captured_changes(job: dict) -> dict:
+    """任务的改动产物；没有时说清楚原因。"""
+    for artifact in job.get("artifacts") or []:
+        if artifact["name"] == changes.ARTIFACT_NAME:
+            return artifact
+    if job["status"] not in TERMINAL_STATUSES:
+        raise changes.ChangesError(f"job {job['id']} is still {job['status']}")
+    if not job.get("capture_diff"):
+        raise changes.ChangesError(f"job {job['id']} was submitted without "
+                                   "--capture-diff")
+    why = f"job {job['id']} has no captured changes (status={job['status']}"
+    if job.get("error"):
+        why += f", error={job['error']}"
+    why += ")"
+    if (job["status"] != "succeeded"
+            and job["capture_diff"] != changes.CAPTURE_ALWAYS):
+        why += "; use --capture-diff=always to keep changes of failed jobs"
+    elif not job.get("error"):
+        why += "; they may have expired, or the executor needs an upgrade"
+    raise changes.ChangesError(why)
+
+
+def _apply_changes(args, job: dict, patch: Path, header: dict) -> int:
+    if header["base-tree"] == header["result-tree"]:
+        print(f"job {job['id']} changed no files")
+        return 0
+    print(changes.stat(patch))
+    if args.stat:
+        return 0
+    if job["status"] != "succeeded":
+        print(f"warning: job {job['id']} ended as {job['status']}; its changes "
+              "may be incomplete", file=sys.stderr)
+    repo = gitops.repo_root(args.repo or ".")
+    if args.branch:
+        message = (f"calltable job {job['id']}\n\n"
+                   f"Host: {job['host']}\nCommand: {shlex.join(job['cmd'])}\n")
+        sha = changes.apply_to_branch(repo, patch, header, args.branch,
+                                      message, dry_run=args.dry_run)
+        done = f"created branch {args.branch} at {sha[:12]} (not checked out)"
+    else:
+        changes.apply_to_worktree(repo, patch, header, dry_run=args.dry_run)
+        done = f"applied to {repo} (not staged)"
+    print("dry-run: applies cleanly; nothing was changed" if args.dry_run
+          else done)
+    return 0
+
+
 def cmd_logs(config: Config, args) -> int:
     client = _client(config, args)
     offset = int(args.offset or 0)
@@ -1278,6 +1362,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--supersede", choices=["queued", "all"],
                      help="which older jobs --supersede-key cancels: only "
                           "queued ones (default), or running ones as well")
+    run.add_argument("--capture-diff", nargs="?", choices=changes.CAPTURE_MODES,
+                     const=changes.CAPTURE_SUCCESS, default="",
+                     help="send the files the command changed back to the hub "
+                          "for `ct apply`; =always also when it fails, times "
+                          "out or is cancelled")
     run.add_argument("--hold-while-alive", action="store_true",
                      help="cancel the ticket if the client stops heartbeating "
                           "while the job is queued (ct wait heartbeats for you)")
@@ -1321,6 +1410,20 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("id")
     show.add_argument("--json", action="store_true")
     show.set_defaults(func=cmd_show)
+
+    apply = csub.add_parser(
+        "apply", help="apply the changes captured by ct run --capture-diff")
+    _add_cli_options(apply)
+    apply.add_argument("id")
+    apply.add_argument("--stat", action="store_true",
+                       help="only list what the job changed")
+    apply.add_argument("--dry-run", action="store_true",
+                       help="run every check but change nothing")
+    apply.add_argument("--branch", metavar="NAME",
+                       help="commit the result to this new branch instead of "
+                            "touching the working tree")
+    apply.add_argument("--repo", help="git repository (default: cwd)")
+    apply.set_defaults(func=cmd_apply)
 
     logs = csub.add_parser("logs", help="print logs")
     _add_cli_options(logs)

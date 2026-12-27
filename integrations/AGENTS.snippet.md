@@ -53,6 +53,10 @@ called. Do not stand at the counter asking "is it ready?" in a loop.
 9. Before reporting a failure, read the verdict, not just the exit code:
    `ct show <job-id>` (status, exit code, duration, `error`, artifacts,
    webhook delivery status). Quote the failed command and the last log lines.
+10. If the job is meant to change files (snapshots, generated code), submit it
+    with `--capture-diff`, then read `ct apply <job-id> --stat` before running
+    `ct apply <job-id>`. If it refuses because the working tree has moved on, use
+    `--branch <name>` and merge; do not copy files by hand.
 ```
 
 Related docs:

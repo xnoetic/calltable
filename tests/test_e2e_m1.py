@@ -546,6 +546,61 @@ class EndToEndM1Tests(DumpLogsOnFailure, unittest.TestCase):
             if new_id:
                 self._cancel(new_id)
 
+    # ------------------------------------------------------------ 改动回传
+    def _capture_job(self, code, *extra):
+        result = self._submit("--detach", *extra, description="capture",
+                              command=[sys.executable.replace("\\", "/"),
+                                       "-c", code])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job_id = job_id_from(result.stdout)
+        self._wait_status(job_id, ("succeeded", "failed", "error"))
+        return job_id
+
+    def test_capture_diff_and_apply(self):
+        clone = self.root / "apply-clone"
+        git(self.root, "clone", "-q", str(self.repo), str(clone))
+        repo = ("--repo", str(clone))
+        job_id = self._capture_job(
+            "open('gen.bin','wb').write(bytes(range(256)))", "--capture-diff")
+        self._wait_until(lambda: "captured changes to 1 file(s)"
+                         in self._job_log(job_id), message="capture log line")
+
+        shown = self._cli("apply", job_id, "--stat")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("gen.bin", shown.stdout)
+        dry = self._cli("apply", job_id, *repo, "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertFalse((clone / "gen.bin").exists())
+        applied = self._cli("apply", job_id, *repo)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual((clone / "gen.bin").read_bytes(), bytes(range(256)))
+        # 工作区已经变了：再来一次要拒绝，新分支仍然可以。
+        again = self._cli("apply", job_id, *repo)
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("--branch", again.stderr)
+        branch = self._cli("apply", job_id, *repo, "--branch", "from-job")
+        self.assertEqual(branch.returncode, 0, branch.stderr)
+        self.assertIn("gen.bin", git(clone, "ls-tree", "--name-only", "from-job"))
+
+    def test_capture_diff_of_a_failed_job_needs_always(self):
+        code = "open('half.txt','w').write('x'); raise SystemExit(3)"
+        for mode, expected in (("success", 2), ("always", 0)):
+            with self.subTest(mode=mode):
+                job_id = self._capture_job(code, f"--capture-diff={mode}")
+                job = self._api(f"/api/jobs/{job_id}")
+                self.assertEqual((job["status"], job["exit_code"]),
+                                 ("failed", 3))
+                shown = self._cli("apply", job_id, "--stat")
+                self.assertEqual(shown.returncode, expected, shown.stderr)
+                self.assertIn("half.txt" if expected == 0
+                              else "--capture-diff=always",
+                              shown.stdout + shown.stderr)
+
+    def test_apply_explains_a_job_without_capture(self):
+        shown = self._cli("apply", self._capture_job("print(1)"))
+        self.assertEqual(shown.returncode, 2)
+        self.assertIn("without --capture-diff", shown.stderr)
+
     # ------------------------------------------------------------ 预计时间
     def test_eta_is_reported_once_history_exists(self):
         for index in range(3):

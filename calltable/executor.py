@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from . import __version__, disk, gitops, proc, proc_init
+from . import __version__, changes, disk, gitops, proc, proc_init
 from .client import HubClient, HubError
 from .config import Config
 from .util import now, parse_size, valid_project_name
@@ -957,6 +957,7 @@ class Executor:
             if not self._revoked.get(job_id):
                 notes += self._collect_artifacts(job_id, work,
                                                  profile.get("artifacts") or [])
+                notes += self._capture_diff(job, run_dir, work, mirror, status)
             if notes:
                 extra = "; ".join(notes)
                 outcome["error"] = (f"{outcome['error']}; {extra}"
@@ -1778,6 +1779,45 @@ class Executor:
                                        scanned, sorted(pruned), truncated)
         return notes
 
+    def _capture_diff(self, job: dict, run_dir: Path, work: Path,
+                      mirror: Path, status: str) -> list[str]:
+        """``--capture-diff``：把命令对工作区的改动作为产物回传。
+
+        和收产物一样，失败只记一条说明，不改 status / exit_code。放在收产物
+        之后：任务自己收了同名文件时，以这一份为准。
+        """
+        mode = job.get("capture_diff") or ""
+        if not mode or (mode != changes.CAPTURE_ALWAYS
+                        and status != "succeeded"):
+            return []
+        job_id = job["id"]
+        patch = run_dir / "changes.patch"
+        try:
+            count = changes.capture(mirror, work, job["sha"], job_id, run_dir,
+                                    patch, drop_env=HUB_CREDENTIAL_ENV)
+            self.client.upload_file(
+                f"/api/jobs/{job_id}/artifacts", patch,
+                headers={"X-Calltable-Path":
+                         urllib.parse.quote(changes.ARTIFACT_NAME)})
+        except Exception as exc:
+            return [f"changes were not captured: {exc}"]
+        finally:
+            patch.unlink(missing_ok=True)
+        self._append_log_line(
+            job_id, f"captured changes to {count} file(s)"
+            + (f"; apply them with: ct apply {job_id}" if count else ""))
+        return []
+
+    def _append_log_line(self, job_id: str, text: str) -> None:
+        """往任务日志末尾补一行 ``[calltable] ...``；发不出去就算了。"""
+        try:
+            self.client.request(
+                "POST", f"/api/jobs/{job_id}/logs",
+                data=f"\n[calltable] {text}\n".encode("utf-8"),
+                headers={"Content-Type": "application/octet-stream"})
+        except Exception:
+            pass
+
     def _explain_no_artifacts(self, job_id: str, patterns: list[str],
                               scanned: int, pruned: list[str],
                               truncated: bool) -> None:
@@ -1797,14 +1837,8 @@ class Executor:
                 "skipped director" + ("y " if len(pruned) == 1 else "ies ")
                 + ", ".join(pruned[:8]) + (" ..." if len(pruned) > 8 else "")
                 + " (name one in a pattern to collect from it)")
-        line = (f"\n[calltable] artifacts: no files matched {shown} "
-                f"({'; '.join(details)})\n")
-        try:
-            self.client.request(
-                "POST", f"/api/jobs/{job_id}/logs", data=line.encode("utf-8"),
-                headers={"Content-Type": "application/octet-stream"})
-        except Exception:
-            pass
+        self._append_log_line(job_id, f"artifacts: no files matched {shown} "
+                                      f"({'; '.join(details)})")
 
     # ------------------------------------------------------------ 清理
     def _schedule_cleanup(self, run_dir: Path, status: str) -> None:
