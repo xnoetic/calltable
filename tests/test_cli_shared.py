@@ -11,7 +11,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from calltable import cli, cloudrun_cli, doctor
+from calltable import cli, cloudrun_cli, doctor, kibotos_cli
 from calltable.client import client_for
 from calltable.util import human_bytes, version_tuple
 from tests.helpers import make_config
@@ -47,10 +47,13 @@ class ClientForTests(unittest.TestCase):
     def test_both_clis_use_the_same_function(self):
         self.assertIs(cli.client_for, client_for)
         self.assertIs(cloudrun_cli.client_for, client_for)
+        self.assertIs(kibotos_cli.client_for, client_for)
 
     def test_each_cli_module_imports_on_its_own(self):
         for code in ("import calltable.cli",
                      "import calltable.cloudrun_cli, sys; "
+                     "assert 'calltable.cli' not in sys.modules",
+                     "import calltable.kibotos_cli, sys; "
                      "assert 'calltable.cli' not in sys.modules"):
             with self.subTest(code):
                 proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT,

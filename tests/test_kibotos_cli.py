@@ -182,7 +182,7 @@ class CommandTests(unittest.TestCase):
                 "executions": [row]}
         client = mock.Mock()
         client.get_json.return_value = {"hosts": {"kb": info}}
-        with mock.patch("calltable.cli._client", return_value=client):
+        with mock.patch.object(kibotos_cli, "client_for", return_value=client):
             code, out, err = self.run_cli("status")
             self.assertEqual(code, 0, err)
             client.get_json.assert_called_with("/api/providers?provider=kibotos")

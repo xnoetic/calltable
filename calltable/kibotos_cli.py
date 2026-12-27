@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .client import client_for
 from .cloudrun_cli import UsageError, apply_commands, print_commands
 from .config import Config
 from .kibotos import PROVIDER, KibotosSettings
@@ -130,8 +131,7 @@ def _money(value) -> str:
 
 
 def _status(config: Config, args) -> int:
-    from .cli import _client
-    data = _client(config, args).get_json("/api/providers?provider=kibotos") or {}
+    data = client_for(config, args).get_json("/api/providers?provider=kibotos") or {}
     hosts = data.get("hosts") or {}
     if not hosts:
         print("no kibotos hosts on this hub")
